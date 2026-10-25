@@ -139,3 +139,51 @@ class Forecast:
             }.get(status, "unknown failure")
             raise RuntimeError(f"native forecast: {reason} (status {status})")
         return output
+
+    def forecast_scenarios(
+        self, histories, velocity, leads, *, members=96, workers=1,
+        seed=20260817, config=None,
+    ):
+        """Equal-weight mixture of plausible input histories, run in native code.
+
+        histories is [scenario,3,N,N]; velocity is shared [2,N,N]. Total
+        members must divide evenly across scenarios. Each scenario fits its
+        own native model. Return [member,lead,N,N], grouped by input scenario.
+        Scenario seeds come from NumPy SeedSequence(seed).generate_state(S),
+        except S=1 preserves forecast(..., seed=seed) exactly. A failed scenario
+        raises; scenarios are never silently dropped or reweighted.
+        """
+        c = self.config if config is None else config
+        if not isinstance(c, ForecastConfig):
+            raise TypeError("config must be ForecastConfig")
+        c.validate_backend(self.backend)
+        members = _integer(members, "members", 1, c.max_members)
+        leads = _integer(leads, "leads", 1, c.max_leads)
+        workers = _integer(workers, "workers", 1, sys.maxsize)
+        seed = _integer(seed, "seed", 0, 0xFFFFFFFF)
+        source = np.asarray(histories)
+        n = c.size
+        if source.ndim != 4 or source.shape[1:] != (3, n, n):
+            raise ValueError(f"requires histories (scenario,3,{n},{n})")
+        scenarios = source.shape[0]
+        if scenarios < 1 or scenarios > members or members % scenarios:
+            raise ValueError("members must divide evenly across nonempty input scenarios")
+        if source.dtype.kind not in "biuf" or not np.isfinite(source).all():
+            raise ValueError("histories must contain finite real values")
+        motion = np.asarray(velocity)
+        if (motion.shape != (2, n, n)
+                or motion.dtype not in (np.dtype("float32"), np.dtype("float64"))
+                or not np.isfinite(motion).all()):
+            raise ValueError("velocity must be finite float32/float64 [2,N,N]")
+        seeds = [seed] if scenarios == 1 else np.random.SeedSequence(seed).generate_state(scenarios)
+        per_scenario = members // scenarios
+        result = np.empty((members, leads, n, n), dtype=np.float64)
+        for i in range(scenarios):
+            try:
+                result[i * per_scenario:(i + 1) * per_scenario] = self.forecast(
+                    source[i], motion, leads, members=per_scenario, workers=workers,
+                    seed=int(seeds[i]), config=c,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"input scenario {i + 1}/{scenarios}: {exc}") from exc
+        return result

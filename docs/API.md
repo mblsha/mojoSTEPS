@@ -101,3 +101,26 @@ disjoint-buffer, finite-input, motion-rounding and serialization rules above
 still apply. The example optionally accepts `SIZE KM_PER_PIXEL TIMESTEP_MINUTES`
 after its original arguments and selects the v2 entry; no Python forecast is
 involved. `scripts/check_runtime_c.py` verifies both C and Python v2 calls.
+
+## Input observation ensembles
+
+`engine.forecast_scenarios(histories, velocity, leads, *, members=96, workers=1,
+seed=20260817, config=None)` runs an equal-weight mixture of plausible initial
+conditions through the same standalone native forecast core. `histories` is
+finite real dBZ with shape `[scenario,3,N,N]`; velocity is shared `[2,N,N]`.
+Total members must divide evenly across scenarios and satisfy the configured
+member bound. For eight histories and 96 total members, each native forecast
+contributes twelve members. Output is `[members,leads,N,N]`, with contiguous
+member groups in input-scenario order. Model fitting repeats for each scenario,
+so runtime increases relative to one 96-member call. Calls run sequentially;
+peak output storage remains the total ensemble plus one scenario output.
+
+For multiple scenarios the per-scenario seeds are
+`numpy.random.SeedSequence(seed).generate_state(scenario_count)`. A single
+scenario preserves the ordinary `forecast(..., seed=seed)` result exactly.
+A scenario error raises with its scenario number; no probability mass is
+silently discarded or reweighted. No-rain and degeneracy rules match the
+ordinary forecast. The caller owns observation-error calibration, spatial and
+temporal dependence, source-current uncertainty and missing-input handling.
+This API adds orchestration at the NumPy boundary; the forecast algorithm,
+CPU/Metal kernels and C ABI remain unchanged.
