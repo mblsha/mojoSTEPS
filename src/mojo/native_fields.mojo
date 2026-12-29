@@ -11,6 +11,8 @@ from std.memory import Pointer, bitcast
 comptime IndexPtr = Pointer[Int, MutUntrackedOrigin]
 comptime U64Ptr = Pointer[UInt64, MutUntrackedOrigin]
 comptime I32Ptr = Pointer[Int32, MutUntrackedOrigin]
+comptime I16Ptr = Pointer[Int16, MutUntrackedOrigin]
+comptime U8Ptr = Pointer[UInt8, MutUntrackedOrigin]
 
 
 def sum_values(values: F64Ptr, count: Int) -> Float64:
@@ -638,6 +640,64 @@ def advect[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, displacement: F64P
                 output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
 
 
+def dilated_mask_u8[SIZE: Int = 192](
+    field: F64Ptr, output: U8Ptr, distance: I16Ptr, threshold: Float64 = 10.0, radius: Int = 4,
+):
+    """L1 distance transform using Int16 distance (L2-resident) emitting 1-byte UInt8 mask (0..11, 255=NaN)."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    var has_wet = False
+    for i in range(PIXELS):
+        if field[unsafe_offset=i] >= threshold:
+            has_wet = True
+            break
+    if not has_wet:
+        for i in range(PIXELS):
+            output[unsafe_offset=i] = UInt8(255)
+        return
+    var d0 = Int16(0) if field[unsafe_offset=0] >= threshold else Int16(16384)
+    distance[unsafe_offset=0] = d0
+    for x in range(1, N):
+        d0 = Int16(0) if field[unsafe_offset=x] >= threshold else d0 + Int16(1)
+        distance[unsafe_offset=x] = d0
+    for y in range(1, N):
+        var row = y * N
+        var prev = row - N
+        var v = Int16(0) if field[unsafe_offset=row] >= threshold else min(Int16(16384), distance[unsafe_offset=prev] + Int16(1))
+        distance[unsafe_offset=row] = v
+        for x in range(1, N):
+            var i = row + x
+            if field[unsafe_offset=i] >= threshold:
+                v = Int16(0)
+            else:
+                v = min(v + Int16(1), distance[unsafe_offset=prev + x] + Int16(1))
+            distance[unsafe_offset=i] = v
+    var base_r = Int16(radius + 11)
+    var last_row = (N - 1) * N
+    var v_last = distance[unsafe_offset=last_row + N - 1]
+    output[unsafe_offset=last_row + N - 1] = UInt8(max(Int16(0), min(Int16(11), base_r - v_last)))
+    for xx in range(1, N):
+        var x = N - 1 - xx
+        var i = last_row + x
+        v_last = min(distance[unsafe_offset=i], v_last + Int16(1))
+        distance[unsafe_offset=i] = v_last
+        output[unsafe_offset=i] = UInt8(max(Int16(0), min(Int16(11), base_r - v_last)))
+    for yy in range(1, N):
+        var y = N - 1 - yy
+        var row = y * N
+        var next = row + N
+        var i_end = row + N - 1
+        var v = min(distance[unsafe_offset=i_end], distance[unsafe_offset=next + N - 1] + Int16(1))
+        distance[unsafe_offset=i_end] = v
+        output[unsafe_offset=i_end] = UInt8(max(Int16(0), min(Int16(11), base_r - v)))
+        for xx in range(1, N):
+            var x = N - 1 - xx
+            var i = row + x
+            v = min(distance[unsafe_offset=i], min(v + Int16(1), distance[unsafe_offset=next + x] + Int16(1)))
+            distance[unsafe_offset=i] = v
+            output[unsafe_offset=i] = UInt8(max(Int16(0), min(Int16(11), base_r - v)))
+
+
 def dilated_mask_i32[SIZE: Int = 192](field: F64Ptr, output: F64Ptr, distance: I32Ptr, threshold: Float64 = 10.0, radius: Int = 4):
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE
@@ -842,6 +902,50 @@ def sort_indices(values: F64Ptr, order: IndexPtr, left: Int, right: Int):
     _ = keys1
     _ = idx0
     _ = idx1
+
+
+def mask_and_probability_match_fast[SIZE: Int = 192](
+    field: F64Ptr, mask: U8Ptr, target_sorted: F64Ptr, low: Float64, target_wet: Int,
+    keys0: U64Ptr, keys1: U64Ptr, idx0: I32Ptr, idx1: I32Ptr, output: F64Ptr,
+):
+    """Fused UInt8 mask application + wet-only radix sort + CDF matching (skips field read when mask==0)."""
+    comptime PIXELS = SIZE * SIZE
+    comptime INV11 = 1.0 / 11.0
+    var target_min = target_sorted[unsafe_offset=0]
+    var wet = 0
+    for i in range(PIXELS):
+        var mv = mask[unsafe_offset=i]
+        if mv == UInt8(0):
+            output[unsafe_offset=i] = target_min
+        else:
+            var v: Float64
+            if mv == UInt8(11):
+                v = field[unsafe_offset=i]
+            elif mv == UInt8(255):
+                v = nan[DType.float64]()
+            else:
+                v = low + (field[unsafe_offset=i] - low) * (Float64(mv) * INV11)
+            if v > low:
+                keys0[unsafe_offset=wet] = float64_to_sortable_u64(v)
+                idx0[unsafe_offset=wet] = Int32(i)
+                wet += 1
+            else:
+                output[unsafe_offset=i] = target_min
+    var cutoff = target_min
+    if target_wet > wet:
+        var rank = (1.0 - Float64(wet) / Float64(PIXELS)) * Float64(PIXELS - 1)
+        var r = Int(floor(rank))
+        var fraction = rank - Float64(r)
+        cutoff = target_sorted[unsafe_offset=r] * (1.0 - fraction) + target_sorted[unsafe_offset=min(r + 1, PIXELS - 1)] * fraction
+    var in_alt = radix_sort_pairs(keys0, keys1, idx0, idx1, wet)
+    var fi = idx1 if in_alt else idx0
+    var dry = PIXELS - wet
+    for r in range(wet):
+        var rank = dry + r
+        var value = target_sorted[unsafe_offset=rank]
+        if value < cutoff:
+            value = target_min
+        output[unsafe_offset=Int(fi[unsafe_offset=r])] = value
 
 
 def probability_match_fast[SIZE: Int = 192](

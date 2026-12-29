@@ -21,6 +21,8 @@ comptime PARAM_VELOCITY = PARAM_DIRECTION + 4 * PIXELS
 comptime PARAM_EPS = PARAM_VELOCITY + 4 * PIXELS
 comptime FPtr = MutPointer[Float32, MutAnyOrigin]
 comptime IPtr = MutPointer[Int32, MutAnyOrigin]
+comptime I16Ptr = MutPointer[Int16, MutAnyOrigin]
+comptime U8Ptr = MutPointer[UInt8, MutAnyOrigin]
 
 @inline(.always)
 def get(p: FPtr, i: Int) -> D2:
@@ -1030,6 +1032,126 @@ def apply_cdf_radix[SIZE: Int = 192](
     if less(value, get(cutoffs, m)) or equal(get(field, m * PIXELS + px), get(lows, m)):
         value = low_t
     put(matched, m * PIXELS + px, value)
+
+
+def mask_rows_coalesced_i16[SIZE: Int = 192](
+    field: FPtr, distance: I16Ptr, threshold_hi: Float32, threshold_lo: Float32,
+):
+    """Coalesced 16-row tile horizontal L1 distance sweep writing Int16 (2x less DRAM traffic)."""
+    comptime N = SIZE
+    comptime ROWS = 16
+    var t = thread_idx.x
+    var row_group = block_idx.x * ROWS
+    var sdist = unsafe_stack_allocation[ROWS * N, Int16, address_space=.SHARED]()
+    var thr = D2(threshold_hi, threshold_lo)
+    var r_ld = t >> 4
+    var x0 = t & 15
+    var g_row_base = (row_group + r_ld) * N
+    var s_row_base = r_ld * N
+    for x in range(x0, N, 16):
+        var d = Int16(0) if not less(get(field, g_row_base + x), thr) else Int16(16384)
+        sdist[s_row_base + x] = d
+    barrier()
+    if t < ROWS:
+        var sb = t * N
+        var d = Int16(16384)
+        for x in range(N):
+            var v = sdist[sb + x]
+            d = Int16(0) if v == 0 else min(Int16(16384), d + Int16(1))
+            sdist[sb + x] = d
+        d = Int16(16384)
+        for xx in range(N):
+            var x = N - 1 - xx
+            d = min(sdist[sb + x], d + Int16(1))
+            sdist[sb + x] = d
+    barrier()
+    for x in range(x0, N, 16):
+        distance[g_row_base + x] = sdist[s_row_base + x]
+
+
+def mask_columns_u8[SIZE: Int = 192](distance: I16Ptr, mask: U8Ptr, radius: Int32):
+    """Vertical L1 distance sweep over Int16 distance emitting 1-byte UInt8 mask (0..11, 255=NaN)."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    var column = global_idx.x
+    var m = column // N
+    var x = column % N
+    var dist = Int16(16384)
+    for y in range(N):
+        var i = m * PIXELS + y * N + x
+        dist = min(distance[i], dist + Int16(1))
+        distance[i] = dist
+    dist = Int16(16384)
+    var base_r = Int16(radius + 11)
+    for yy in range(N):
+        var y = N - 1 - yy
+        var i = m * PIXELS + y * N + x
+        dist = min(distance[i], dist + Int16(1))
+        if dist >= Int16(16384):
+            mask[i] = UInt8(255)
+        else:
+            mask[i] = UInt8(max(Int16(0), min(Int16(11), base_r - dist)))
+
+
+def apply_mask_compact_wet_u8[SIZE: Int = 192](
+    field: FPtr, mask: U8Ptr, lows: FPtr, params: FPtr,
+    wet_count: IPtr, keys: U32Ptr, indices: IPtr, matched: FPtr, count: Int32,
+):
+    """Fused UInt8 apply_mask + direct dry CDF write (skips field read when mask==0) + wet compaction."""
+    comptime PIXELS = SIZE * SIZE
+    comptime INV11_F64 = Float64(1.0) / Float64(11.0)
+    comptime INV11 = D2(Float32(INV11_F64), Float32(INV11_F64 - Float64(Float32(INV11_F64))))
+    var i = global_idx.x
+    var t = thread_idx.x
+    var m = (block_idx.x * 256) // PIXELS
+    var is_wet = Int32(0)
+    var key = UInt32(0)
+    var px = Int32(0)
+    if i < Int(count) * PIXELS:
+        var mv = mask[i]
+        if mv == UInt8(0):
+            put(matched, i, get(params + 60, 0))
+        else:
+            var low = get(lows, m)
+            var value: D2
+            if mv == UInt8(11):
+                value = get(field, i)
+            elif mv == UInt8(255):
+                value = D2(nan[DType.float32](), 0)
+            else:
+                var mval = dd_mul(D2(Float32(mv), 0), INV11)
+                value = dd_add(low, dd_mul(dd_add(get(field, i), -low), mval))
+            if less(low, value):
+                put(field, i, value)
+                is_wet = Int32(1)
+                key = f32_to_sortable_u32(value[0])
+                px = Int32(i % PIXELS)
+            else:
+                put(matched, i, get(params + 60, 0))
+    var sw = unsafe_stack_allocation[8, Int32, address_space=.SHARED]()
+    var sbase = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
+    var lane = t & 31
+    var wid = t >> 5
+    var wscan = warp.prefix_sum[exclusive=True](is_wet)
+    if lane == 31:
+        sw[wid] = wscan + is_wet
+    barrier()
+    if wid == 0:
+        var wv = sw[lane] if lane < 8 else Int32(0)
+        var ws = warp.prefix_sum[exclusive=True](wv)
+        if lane < 8:
+            sw[lane] = ws
+        if lane == 7:
+            var block_wet = ws + wv
+            if block_wet > 0:
+                sbase[0] = Atomic.fetch_add(wet_count + m, block_wet)
+            else:
+                sbase[0] = Int32(0)
+    barrier()
+    if is_wet != 0:
+        var dst = m * PIXELS + Int(sbase[0] + wscan + sw[wid])
+        keys[dst] = key
+        indices[dst] = px
 
 
 def apply_mask_compact_wet[SIZE: Int = 192](

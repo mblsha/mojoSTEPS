@@ -19,9 +19,9 @@ from native_fft import FFT, F64Ptr, N, PIXELS, FREQUENCIES, data
 from native_rng import MT19937
 from native_config import RuntimeOptions
 from native_fields import (
-    IndexPtr, U64Ptr, I32Ptr, sum_values, sum_sq_diff, sum_and_sumsq, normalize, normalize_into, statistics,
-    minimum, align, align_row, advect, advect_interleaved, advect_perturbed, dilated_mask, dilated_mask_i32,
-    sort_indices, probability_match, probability_match_fast, float64_to_sortable_u64, radix_sort_pairs,
+    IndexPtr, U64Ptr, I32Ptr, I16Ptr, U8Ptr, sum_values, sum_sq_diff, sum_and_sumsq, normalize, normalize_into, statistics,
+    minimum, align, align_row, advect, advect_interleaved, advect_perturbed, dilated_mask, dilated_mask_i32, dilated_mask_u8,
+    sort_indices, probability_match, probability_match_fast, mask_and_probability_match_fast, float64_to_sortable_u64, radix_sort_pairs,
 )
 
 comptime LEVELS = 6
@@ -463,10 +463,10 @@ struct MemberWorkspace[SIZE: Int = 192](Movable):
     var state: List[Float64]
     var field: List[Float64]
     var matched: List[Float64]
-    var mask: List[Float64]
+    var mask: List[UInt8]
+    var dist16: List[Int16]
     var displacement: List[Float64]
     var perturbed_velocity: List[Float64]
-    var indices: List[Int]
     var keys0: List[UInt64]
     var keys1: List[UInt64]
     var idx0: List[Int32]
@@ -478,10 +478,10 @@ struct MemberWorkspace[SIZE: Int = 192](Movable):
         self.state = List[Float64](length=2 * LEVELS * Self.PIXELS, fill=0)
         self.field = List[Float64](length=Self.PIXELS, fill=0)
         self.matched = List[Float64](length=Self.PIXELS, fill=0)
-        self.mask = List[Float64](length=Self.PIXELS, fill=0)
+        self.mask = List[UInt8](length=Self.PIXELS, fill=0)
+        self.dist16 = List[Int16](length=Self.PIXELS, fill=0)
         self.displacement = List[Float64](length=2 * Self.PIXELS, fill=0)
         self.perturbed_velocity = List[Float64](length=2 * Self.PIXELS, fill=0)
-        self.indices = List[Int](length=Self.PIXELS, fill=0)
         self.keys0 = List[UInt64](length=Self.PIXELS, fill=0)
         self.keys1 = List[UInt64](length=Self.PIXELS, fill=0)
         self.idx0 = List[Int32](length=Self.PIXELS, fill=0)
@@ -493,7 +493,7 @@ def simulate_member_ws[SIZE: Int = 192](
     combined_filters: F64Ptr, initial: F64Ptr,
     means: F64Ptr, deviations: F64Ptr, coefficients: F64Ptr,
     target: F64Ptr, target_wet: Int, direction: F64Ptr, velocity: F64Ptr,
-    initial_mask: F64Ptr, seed: UInt32, eps_par: Float64, eps_perp: Float64,
+    initial_mask: U8Ptr, seed: UInt32, eps_par: Float64, eps_perp: Float64,
     leads: Int, output: F64Ptr, options: RuntimeOptions,
     member_id: Int = 0,
 ):
@@ -513,7 +513,8 @@ def simulate_member_ws[SIZE: Int = 192](
     var rng = MT19937(seed)
     _ = rng.below(UInt32(1000000000))
     var state_ptr = data(ws.state)
-    var mask_ptr = data(ws.mask)
+    var mask_ptr = ws.mask.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var dist16_ptr = ws.dist16.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var disp_ptr = data(ws.displacement)
     var i_init = 0
     while i_init <= 2 * LEVELS * PIXELS - 4:
@@ -524,7 +525,7 @@ def simulate_member_ws[SIZE: Int = 192](
         i_init += 1
     var i_m = 0
     while i_m <= PIXELS - 4:
-        mask_ptr.store[width=4](i_m, initial_mask.load[width=4](i_m))
+        mask_ptr.unsafe_store[width=4](i_m, initial_mask.unsafe_load[width=4](i_m))
         disp_ptr.store[width=4](i_m, SIMD[DType.float64, 4](0))
         disp_ptr.store[width=4](PIXELS + i_m, SIMD[DType.float64, 4](0))
         i_m += 4
@@ -539,7 +540,6 @@ def simulate_member_ws[SIZE: Int = 192](
     var fld = data(ws.field)
     var mtd = data(ws.matched)
     var pv = data(ws.perturbed_velocity)
-    var ip = ws.indices.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var k0 = ws.keys0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var k1 = ws.keys1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var ix0 = ws.idx0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
@@ -634,25 +634,12 @@ def simulate_member_ws[SIZE: Int = 192](
             var now = perf_counter_ns()
             t_decompose += now - t_start
             t_start = now
-        var low_splat = SIMD[DType.float64, 4](low)
-        var pm = 0
-        while pm <= PIXELS - 4:
-            var v = fld.unsafe_load[width=4](pm)
-            var m = mask_ptr.unsafe_load[width=4](pm)
-            var out_v = low_splat + (v - low_splat) * m
-            out_v = out_v.gt(low_splat).select(out_v, low_splat)
-            fld.unsafe_store[width=4](pm, out_v)
-            pm += 4
-        comptime if CPU_PROFILE:
-            var now = perf_counter_ns()
-            t_evolve += now - t_start
-            t_start = now
-        probability_match_fast[SIZE](fld, target, low, target_wet, k0, k1, ix0, ix1, mtd)
+        mask_and_probability_match_fast[SIZE](fld, mask_ptr, target, low, target_wet, k0, k1, ix0, ix1, mtd)
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_cdf += now - t_start
             t_start = now
-        dilated_mask_i32[SIZE](mtd, mask_ptr, ix0, options.precip_thr, options.mask_radius())
+        dilated_mask_u8[SIZE](mtd, mask_ptr, dist16_ptr, options.precip_thr, options.mask_radius())
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_mask += now - t_start
@@ -715,9 +702,14 @@ def forecast_native[SIZE: Int = 192](
     for i in range(3 * LEVELS):
         if not isfinite(model.coefficients[i]):
             return 2
-    var initial_mask = List[Float64](length=PIXELS, fill=0)
-    var init_dist = List[Int](length=PIXELS, fill=0)
-    dilated_mask[SIZE](input + 2 * PIXELS, data(initial_mask), init_dist.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), options.precip_thr, options.mask_radius())
+    var initial_mask = List[UInt8](length=PIXELS, fill=0)
+    var init_dist = List[Int16](length=PIXELS, fill=0)
+    dilated_mask_u8[SIZE](
+        input + 2 * PIXELS,
+        initial_mask.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        init_dist.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        options.precip_thr, options.mask_radius(),
+    )
     var seeds = List[UInt32](length=members, fill=0)
     var par = List[Float64](length=members, fill=0)
     var perp = List[Float64](length=members, fill=0)
@@ -741,7 +733,7 @@ def forecast_native[SIZE: Int = 192](
     var target = data(model.target)
     var target_wet = model.target_wet
     var direction = data(model.direction)
-    var initial_mask_ptr = data(initial_mask)
+    var initial_mask_ptr = initial_mask.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var num_workers = min(workers, members)
     var next_member = Atomic[Int64](0)
     var counter_ptr = Pointer(to=next_member).unsafe_origin_cast[MutUntrackedOrigin]()

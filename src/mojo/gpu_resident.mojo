@@ -36,9 +36,9 @@ from gpu_fields import (
     local_sort, merge_sort, merge_sorted_tiles, cdf_match, prepare_cdf, apply_cdf,
     radix_init, radix_hist, radix_scan_tiles, radix_scatter, radix_fixup_ties, apply_cdf_radix,
     apply_mask_radix_init, apply_mask_radix_init_dry, perturb_scaled, advection_fused,
-    apply_mask_compact_wet, radix_hist_wet, radix_scan_tiles_wet, radix_scatter_wet,
+    apply_mask_compact_wet, apply_mask_compact_wet_u8, radix_hist_wet, radix_scan_tiles_wet, radix_scatter_wet,
     radix_fixup_ties_wet, prepare_cdf_wet, apply_cdf_wet,
-    mask_rows, mask_rows_coalesced, mask_columns, perturb, advection, copy_eps,
+    mask_rows, mask_rows_coalesced, mask_rows_coalesced_i16, mask_columns, mask_columns_u8, perturb, advection, copy_eps,
 )
 
 
@@ -97,8 +97,8 @@ struct GpuResidentWorkspace[SIZE: Int](Movable):
     var state: DeviceBuffer[DType.float32]
     var field: DeviceBuffer[DType.float32]
     var matched: DeviceBuffer[DType.float32]
-    var mask: DeviceBuffer[DType.float32]
-    var distance: DeviceBuffer[DType.int32]
+    var mask: DeviceBuffer[DType.uint8]
+    var distance: DeviceBuffer[DType.int16]
     var displacement: DeviceBuffer[DType.float32]
     var cascade_stats: DeviceBuffer[DType.float32]
     var block_lows: DeviceBuffer[DType.float32]
@@ -134,8 +134,8 @@ struct GpuResidentWorkspace[SIZE: Int](Movable):
         self.state = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * 2 * LEVELS * Self.PIXELS)
         self.field = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * Self.PIXELS)
         self.matched = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * Self.PIXELS)
-        self.mask = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * Self.PIXELS)
-        self.distance = self.gpu.context.enqueue_create_buffer[DType.int32](members * Self.PIXELS)
+        self.mask = self.gpu.context.enqueue_create_buffer[DType.uint8](members * Self.PIXELS)
+        self.distance = self.gpu.context.enqueue_create_buffer[DType.int16](members * Self.PIXELS)
         self.displacement = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members * Self.PIXELS)
         self.cascade_stats = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members * LEVELS)
         self.block_lows = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * (Self.PIXELS // 256))
@@ -325,8 +325,8 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
 
         var cached = ws.readback.pointer
         gpu.context.enqueue_function[initialize_members_paired[SIZE]](ws.initial_gpu, ws.state, ws.field, ws.displacement, Int32(members), grid_dim=(members * LEVELS * PIXELS + 255) // 256, block_dim=256)
-        gpu.context.enqueue_function[mask_rows_coalesced[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
-        gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
+        gpu.context.enqueue_function[mask_rows_coalesced_i16[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
+        gpu.context.enqueue_function[mask_columns_u8[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
         var rp = rngs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var host_input = gpu.host_input.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var total = members * PIXELS
@@ -370,7 +370,7 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             timer.mark(gpu.context, 5)
             gpu.context.enqueue_function[evolve_paired[SIZE]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, ws.block_lows, Int32(lead), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             gpu.context.enqueue_function[field_minimum_from_blocks[SIZE]](ws.block_lows, ws.lows, ws.dry, grid_dim=members, block_dim=256)
-            gpu.context.enqueue_function[apply_mask_compact_wet[SIZE]](ws.field, ws.mask, ws.lows, ws.params_gpu, ws.dry, ws.keys0, ws.indices0, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[apply_mask_compact_wet_u8[SIZE]](ws.field, ws.mask, ws.lows, ws.params_gpu, ws.dry, ws.keys0, ws.indices0, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 6)
             comptime for rpass in range(4):
                 comptime shift = UInt32(rpass * 8)
@@ -387,8 +387,8 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             gpu.context.enqueue_function[prepare_cdf_wet[SIZE]](ws.dry, ws.params_gpu, ws.cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
             gpu.context.enqueue_function[apply_cdf_wet[SIZE]](ws.indices0, ws.dry, ws.params_gpu, ws.cutoffs, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 8)
-            gpu.context.enqueue_function[mask_rows_coalesced[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
-            gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
+            gpu.context.enqueue_function[mask_rows_coalesced_i16[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
+            gpu.context.enqueue_function[mask_columns_u8[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
             timer.mark(gpu.context, 9)
             var minutes = Float64(lead + 1) * options.timestep
             var along = (10.88 * pow(minutes, 0.23) - 7.68) * inv_vel_scale

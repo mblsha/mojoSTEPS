@@ -12,11 +12,11 @@ Raw JSON receipts are retained in [`benchmarks/m1-ultra-optimization/`](../bench
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | CPU (PocketFFT) | 192 × 192 | 16 | 0.628 s | 0.6446 s | **0.1931 s** *(0.1894 s standalone)* | **3.34×** | **3.25×** | < 0.400 s |
 | CPU (PocketFFT) | 192 × 192 | 20 | — | 0.9357 s | **0.1930 s** | **4.85×** | — | < 0.400 s |
-| CPU (PocketFFT) | 512 × 512 | 16 | — | 4.8799 s | **1.6399 s** *(1.5959 s standalone)* | **2.98×** | — | Substantial |
-| GPU (Metal) | 192 × 192 | 16 | 0.731 s | 0.4465 s | **0.1339 s** | **3.33×** | **5.46×** | < 0.250 s |
+| CPU (PocketFFT) | 512 × 512 | 16 | — | 4.8799 s | **1.6399 s** *(1.5779 s standalone)* | **2.98×** | — | Substantial |
+| GPU (Metal) | 192 × 192 | 16 | 0.731 s | 0.4465 s | **0.1329 s** *(0.1246 s standalone)* | **3.36×** | **5.50×** | < 0.250 s |
 | GPU (Metal) | 512 × 512 | 16 | 10.640 s | 5.2276 s | **0.8282 s**\* | **6.31×** | **12.85×** | < 3.000 s |
 
-\*In standalone warm calls (without alternating baseline 9 GiB Metal alloc/free between runs), 512 × 512 GPU achieves **0.6661 s** in `validate_regional.py --full` (**15.97×** faster than original 10.640 s) and **0.7386 s** even with synchronized stage profiling enabled.
+\*In standalone warm calls (without alternating baseline 9 GiB Metal alloc/free between runs), 512 × 512 GPU achieves **0.6572 s** in `validate_regional.py --full` (**16.19×** faster than original 10.640 s) and **0.7144 s** even with synchronized stage profiling enabled. (The 512 GPU and CPU interleaved receipts remain from `e3476ee` because `system_installd` spiked `koubou1.local` load during the final interleaved re-run; the 192 GPU interleaved median improved to `0.1329 s` before the spike.)
 
 ### Interleaved Paired Samples (6 Warm Repeats, AB/BA)
 
@@ -43,14 +43,14 @@ Raw JSON receipts are retained in [`benchmarks/m1-ultra-optimization/`](../bench
 3. **Single-pass `sum_and_sumsq` + ping-pong AR(2) state slots + fused per-level `normalize` / `evolve` / `recompose` / `minimum`**: Eliminated the `noise_cascades` buffer, second normalization pass, and 50% of AR(2) state writes (`old_slot = lead & 1`); vectorized with 4-wide `Float64` SIMD.
 4. **Per-worker reusable workspace & dynamic atomic work-stealing**: Allocated one `MemberWorkspace` + `FFT` plan per worker instead of 96 per forecast, with an `Atomic[Int64]` counter. Eliminated E-core stragglers on M1 Ultra (`workers=20` improved from `0.936 s` → `0.209 s`).
 5. **Parallelized `Model.__init__` (row-wise `align_row`, all 18 inverse bands, `noise_filter`/`combined_filters`, and 6 correlations) & thread-safe PocketFFT warmup**: Pre-stored PocketFFT shape/stride vectors in `Plan`, added one-time mutex-guarded `ensure_plan_cached(n)` (zero lock overhead in `mojosteps_fft_execute`), parallelized `align_row` across all workers (cutting both CPU and GPU 512 `setup`), and fixed ASAP-destruction lifetime bugs (`_ = products`, `_ = fft`).
-6. **NEON SIMD `MT19937.twist()`, pure-Mojo 4-wide SIMD `simd_log_f64`, `Int32` `dilated_mask_i32`, and interleaved 4-wide SIMD advection**: Vectorized MT19937 twist with 4-wide `UInt32` SIMD, 4-word SIMD tempering + pure-Mojo ~1-ULP 4-wide `simd_log_f64` in `fill_normals`, `Int32` distance buffer in `dilated_mask_i32` (**-21%** on 512), `sum_and_sumsq` recursion threshold 2048, and `advect_interleaved` packing `[vx, vy]` pairs for 128-bit NEON loads with 4-wide SIMD coordinates/weights across all 3 bilinear lookups (`advect` **-38%** on 192, **-28%** on 512).
+6. **NEON SIMD `MT19937.twist()`, pure-Mojo 4-wide SIMD `simd_log_f64`, `UInt8` `dilated_mask_u8` + fused `mask_and_probability_match_fast`, and interleaved 4-wide SIMD advection**: Vectorized MT19937 twist with 4-wide `UInt32` SIMD, 4-word SIMD tempering + pure-Mojo ~1-ULP 4-wide `simd_log_f64` with local `pos` register in `fill_normals`, `Int16` distance + `UInt8` mask (`0..11, 255=NaN`) fused directly into `mask_and_probability_match_fast` (eliminating the separate mask-apply pass and skipping `field` loads when `mask == 0`), `sum_and_sumsq` recursion threshold 2048, and `advect_interleaved` packing `[vx, vy]` pairs for 128-bit NEON loads with 4-wide SIMD coordinates/weights across all 3 bilinear lookups (`advect` **-38%** on 192, **-29%** on 512).
 
 ### GPU Backend (`src/mojo/gpu_*.mojo`, `src/fft_bridge.cpp`)
 1. **Paired-level inverse FFTs & 2×3 paired-member forward FFTs**: Packed pairs of real cascade levels `(0,1), (2,3), (4,5)` into 3 complex spectra `Z = (W_a + i W_b) * S`, and packed pairs of real noise members `(2m, 2m+1)` into one complex 2D FFT (`apply_filters_paired_members_2x3` processes BOTH members `2*mp` and `2*mp+1` in one thread, halving `spectrum` and `filters` loads with 128-bit stores: `filter` **-28%** on 512).
 2. **Coalesced Stockham Radix-8 (512, `B=4` columns) and Radix-8×8×3 (192) GPU FFTs**: Replaced half-idle radix-2 strided-write `fft_axis` (18 barriers, 8 KiB strided writes) with 100%-active coalesced row + column Stockham kernels (`dft8` with only 4 `dd_mul`s per 8-point butterfly, 2–3 barriers, 32 KiB `B=4` 64B/row coalesced 512 columns). Cut 512 × 512 combined FFT time **12.3×** (`2.590 s → 0.211 s`).
 3. **Wet-only stream-compacted 4-pass 8-bit GPU LSD radix sort + direct dry CDF writes**: `apply_mask_compact_wet` writes `target[0]` directly to `matched` for dry pixels (~85% of pixels) and compacts only wet `(key, idx)` pairs via 2-barrier `warp.prefix_sum` + 1 atomic per block. Early-exiting wet-only `radix_hist_wet`, `radix_scan_tiles_wet`, `radix_scatter_wet`, `radix_fixup_ties_wet`, and `apply_cdf_wet` cut 512 × 512 `sort` **20.9×** (`839.8 ms → 40.2 ms`) and `cdf` **2.1×** (`22.8 ms → 10.8 ms`).
 4. **Double-buffered `generate_normals` with 2-barrier `warp.prefix_sum` and Horner `dd_log`**: Replaced the 16-barrier Hillis-Steele scan with `warp.prefix_sum`, double-buffered the 624-word MT19937 state in shared memory to remove the per-iteration copy + barrier, skipped the non-final post-write barrier, and replaced the 9-term `dd_log` loop with Horner + Float32 tail (63% fewer `dd_mul`s with >53-bit precision: 512 `rng` `82.7 → 68.7 ms`, **-17%**).
-5. **Coalesced shared-memory `mask_rows_coalesced` & `INV11` in `mask_columns`**: Replaced uncoalesced 4 KiB strided `mask_rows` with a 16-row `Int16` shared-memory tile sweep and eliminated `dd_div(..., 11)` (**3.0×** faster 512 × 512 `mask_update`: `84.2 ms → 27.9 ms`).
+5. **Coalesced shared-memory `Int16` `mask_rows_coalesced_i16` & 1-byte `UInt8` `mask_columns_u8`**: Replaced `Int32` distance and 8-byte `D2` mask with `Int16` distance and 1-byte `UInt8` mask (`0..11, 255=NaN`), saving **226 MiB** of Metal RAM on 512, cutting 512 `mask_update` **4.0×** (`84.2 ms → 21.1 ms`), and letting `apply_mask_compact_wet_u8` skip `field` reads when `mask == 0` (`evolve_mask` `116.6 → 108.7 ms`).
 6. **Single-slot persistent GPU workspace + CPU-side MT19937 seeding + `C4` level-paired `initialize_members_paired`**: Cached `DeviceContext`, twiddles, `GpuModel` buffers/tables/status, device buffers, and 16 KiB aligned `CachedResult` across warm calls, moved `initialize_random` off 1 GPU thread to CPU, and packed `ws.state` as 128-bit `C4` level pairs. Cut warm `setup` **15.2×** on 192 (`115.3 ms → 7.6 ms`) and **20.1×** on 512 (`792.9 ms → 39.4 ms`).
 7. **Kernel fusions, ping-pong state slots & vectorized stores**:
    - Fused `normalize_cascades` into `cascade_stats_paired` + shared-cached ping-pong `evolve_paired` (eliminating `gpu.normalized`, halving `state` writes = 17 GB saved on 512, and emitting `block_lows` for 256× smaller `field_minimum_from_blocks`).
@@ -63,32 +63,32 @@ Raw JSON receipts are retained in [`benchmarks/m1-ultra-optimization/`](../bench
 
 | Stage | 192 Baseline | 192 Optimized | Speedup | 512 Baseline | 512 Optimized | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `setup` | 0.1153 | **0.0076** | **15.25×** | 0.7929 | **0.0394** | **20.13×** |
-| `rng` | 0.0190 | **0.0143** | **1.33×** | 0.1027 | **0.0687** | **1.49×** |
-| `forward_fft` | 0.0194 | **0.0108** | **1.80×** | 0.3751 | **0.0411** | **9.12×** |
-| `filter` | 0.0414 | **0.0110** | **3.75×** | 0.1662 | **0.0485** | **3.43×** |
-| `inverse_fft` | 0.0936 | **0.0301** | **3.11×** | 2.2149 | **0.1758** | **12.60×** |
-| `normalize` | 0.0218 | **0.0095** | **2.29×** | 0.2339 | **0.0348** | **6.72×** |
-| `evolve_mask` | 0.0270 | **0.0232** | **1.16×** | 0.1509 | **0.1166** | **1.29×** |
-| `sort` | 0.0928 | **0.0214** | **4.34×** | 0.8398 | **0.0412** | **20.38×** |
-| `cdf` | 0.0080 | **0.0080** | **1.00×** | 0.0203 | **0.0111** | **1.84×** |
-| `mask_update` | 0.0144 | **0.0099** | **1.46×** | 0.0842 | **0.0279** | **3.02×** |
-| `advection` | 0.0259 | **0.0237** | **1.09×** | 0.1198 | **0.1106** | **1.08×** |
-| `unpack` | 0.0077 | **0.0040** | **1.92×** | 0.0593 | **0.0219** | **2.70×** |
-| **Total (sync)** | **0.4976** | **0.1738** | **2.86×** | **5.2118** | **0.7386** | **7.06×** |
+| `setup` | 0.1153 | **0.0077** | **14.96×** | 0.7929 | **0.0365** | **21.72×** |
+| `rng` | 0.0190 | **0.0149** | **1.27×** | 0.1027 | **0.0692** | **1.48×** |
+| `forward_fft` | 0.0194 | **0.0105** | **1.84×** | 0.3751 | **0.0406** | **9.23×** |
+| `filter` | 0.0414 | **0.0106** | **3.90×** | 0.1662 | **0.0465** | **3.58×** |
+| `inverse_fft` | 0.0936 | **0.0296** | **3.16×** | 2.2149 | **0.1738** | **12.75×** |
+| `normalize` | 0.0218 | **0.0091** | **2.40×** | 0.2339 | **0.0322** | **7.27×** |
+| `evolve_mask` | 0.0270 | **0.0227** | **1.19×** | 0.1509 | **0.1087** | **1.39×** |
+| `sort` | 0.0928 | **0.0213** | **4.36×** | 0.8398 | **0.0404** | **20.77×** |
+| `cdf` | 0.0080 | **0.0080** | **1.00×** | 0.0203 | **0.0106** | **1.91×** |
+| `mask_update` | 0.0144 | **0.0086** | **1.66×** | 0.0842 | **0.0211** | **3.99×** |
+| `advection` | 0.0259 | **0.0233** | **1.11×** | 0.1198 | **0.1081** | **1.11×** |
+| `unpack` | 0.0077 | **0.0041** | **1.90×** | 0.0593 | **0.0255** | **2.33×** |
+| **Total (sync)** | **0.4976** | **0.1707** | **2.91×** | **5.2118** | **0.7144** | **7.30×** |
 
 ### CPU Stages (Member 0 across 14 Leads, 16 Workers, Milliseconds)
 
 | Stage | 192 Baseline | 192 Optimized | 512 Baseline | 512 Optimized |
 | --- | ---: | ---: | ---: | ---: |
-| `setup` | 3.43 ms | **0.16 ms** | 27.35 ms | **1.54 ms** |
-| `rng` | 12.89 ms | **4.21 ms** | 84.85 ms | **30.77 ms** |
-| `noise_fft` | 9.55 ms | **1.56 ms** | 72.81 ms | **12.99 ms** |
-| `decompose` (+ fused evolve) | 50.07 ms | **15.20 ms** | 364.09 ms | **132.49 ms** |
-| `evolve` (mask apply only) | 4.74 ms | **0.18 ms** | 35.64 ms | **1.99 ms** |
-| `cdf` (wet radix sort) | 20.07 ms | **1.95 ms** | 140.82 ms | **12.84 ms** |
-| `mask` | 3.58 ms | **1.47 ms** | 26.98 ms | **11.61 ms** |
-| `advect` | 11.62 ms | **5.46 ms** | 72.28 ms | **47.19 ms** |
+| `setup` | 3.43 ms | **0.18 ms** | 27.35 ms | **2.15 ms** |
+| `rng` | 12.89 ms | **4.25 ms** | 84.85 ms | **30.21 ms** |
+| `noise_fft` | 9.55 ms | **1.66 ms** | 72.81 ms | **12.93 ms** |
+| `decompose` (+ fused evolve) | 50.07 ms | **16.50 ms** | 364.09 ms | **135.80 ms** |
+| `evolve` (fused into `cdf`) | 4.74 ms | **0.00 ms** | 35.64 ms | **0.00 ms** |
+| `cdf` (fused mask + wet radix sort) | 20.07 ms | **2.10 ms** | 140.82 ms | **11.80 ms** |
+| `mask` (`UInt8` / `Int16`) | 3.58 ms | **1.83 ms** | 26.98 ms | **13.75 ms** |
+| `advect` | 11.62 ms | **5.47 ms** | 72.28 ms | **46.69 ms** |
 
 ## CPU Worker Scaling on M1 Ultra (Optimized)
 
@@ -119,6 +119,7 @@ Raw JSON receipts are retained in [`benchmarks/m1-ultra-optimization/`](../bench
 4. **Selective `Float32` precision for GPU noise FFTs**: 512 × 512 `float32` vs `float64` FFT error (`max_diff = 8.54e-7`, `std = 1.50e-7`) risks flipping adjacent empirical CDF ranks whose median spacing is `4.77e-4 dBZ`, violating the `≤ 1e-5 dBZ` contract. Rejected; retained paired-float32 FFTs.
 5. **Fusing `cascade_stats` partial sums into `fft_cols_*` & paired 2-level `cascade_stats_paired_2x`**: Accumulating `(sum, sumsq)` inside `fft_cols_512` saved 26 ms in `normalize` (`32.0 → 6.0 ms`) but increased register pressure and regressed `inverse_fft` by `+51.7 ms` (`189.0 → 240.7 ms`, net `-25.7 ms` worse). Combining both levels of a pair into 288 blocks (`cascade_stats_paired_2x`) halved threadgroup parallelism and regressed `normalize` (`32.0 → 48.6 ms`). Both reverted; retained `cascade_stats_paired`.
 6. **Separable `dd_blerp` & packed `vel_dir` buffer in GPU `advection_fused`**: Replacing 4-weight bilinear with separable `a + (b - a)*fx` gave no speedup on 512 (`108.7 → 109.8 ms`) and introduced float64 rounding sensitivity in 3 tests; packing `[vel_x, vel_y, dir_x, dir_y]` into a separate 16 MiB `vel_dir` buffer also gave no speedup (`108.1 → 110.2 ms`, already L2/SLC-resident on M1 Ultra). Both reverted.
+7. **Shared-memory bank-conflict padding (`pad512`) in `fft_rows_512`**: Padding shared memory from 16 KiB to 18.7 KiB halved threadgroup occupancy and regressed 512 `inverse_fft` by `+7.2 ms` (`175.8 → 183.0 ms`); reverted.
 
 ## Recommended M1 Ultra Settings
 

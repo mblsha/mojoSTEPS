@@ -137,6 +137,7 @@ struct MT19937(Movable):
             self.has_cached = False
             i = 1
         var s = self.state.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var pos = self.position
         comptime INV_2_53 = 1.0 / 9007199254740992.0
         while i + 7 < count:
             var xv = SIMD[DType.float64, 4](0.0)
@@ -147,9 +148,9 @@ struct MT19937(Movable):
                 var y: Float64
                 var radius: Float64
                 while True:
-                    if self.position <= 620:
-                        var w = s.unsafe_load[width=4](self.position)
-                        self.position += 4
+                    if pos <= 620:
+                        var w = s.unsafe_load[width=4](pos)
+                        pos += 4
                         w ^= w >> 11
                         w ^= (w << 7) & UInt32(0x9d2c5680)
                         w ^= (w << 15) & UInt32(0xefc60000)
@@ -159,8 +160,10 @@ struct MT19937(Movable):
                         x = 2.0 * u0 - 1.0
                         y = 2.0 * u1 - 1.0
                     else:
+                        self.position = pos
                         x = 2.0 * self.uniform() - 1.0
                         y = 2.0 * self.uniform() - 1.0
+                        pos = self.position
                     radius = x * x + y * y
                     if radius < 1.0 and radius > 0.0:
                         break
@@ -179,6 +182,7 @@ struct MT19937(Movable):
             dst[unsafe_offset=i + 6] = first[3]
             dst[unsafe_offset=i + 7] = second[3]
             i += 8
+        self.position = pos
         while i + 1 < count:
             var x: Float64
             var y: Float64
