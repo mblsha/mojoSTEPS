@@ -8,6 +8,7 @@ from std.atomic import Atomic
 from std.math import floor, nan
 from std.memory import unsafe_stack_allocation, bitcast
 from max.gpu import global_idx, block_idx, thread_idx
+from max.gpu.primitives import warp
 from max.gpu.sync import barrier
 from native_fft import N, PIXELS
 from native_core import LEVELS
@@ -110,13 +111,21 @@ def initialize_members[SIZE: Int = 192](initial: FPtr, state: FPtr, field: FPtr,
 def evolve_paired[SIZE: Int = 192](
     state: FPtr, cascades: FPtr, stats: FPtr, params: FPtr, field: FPtr, count: Int32,
 ):
-    """Fused cascade normalization + AR(2) evolution + recomposition directly from paired cascades."""
+    """Fused cascade normalization + AR(2) evolution + recomposition with shared-cached params & stats."""
     comptime PIXELS = SIZE * SIZE
     comptime PAIRS = LEVELS // 2
     var i = global_idx.x
+    var t = thread_idx.x
+    var member = (block_idx.x * 256) // PIXELS
+    var s_params = unsafe_stack_allocation[30, D2, address_space=.SHARED]()
+    var s_stats = unsafe_stack_allocation[6, SIMD[DType.float32, 4], address_space=.SHARED]()
+    if t < 30:
+        s_params[t] = get(params, t)
+    if t < 6 and member < Int(count):
+        s_stats[t] = stats.unsafe_load[width=4](4 * (member * LEVELS + t))
+    barrier()
     if i >= Int(count) * PIXELS:
         return
-    var member = i // PIXELS
     var pixel = i % PIXELS
     var result = D2(0)
     comptime for pair in range(PAIRS):
@@ -124,17 +133,17 @@ def evolve_paired[SIZE: Int = 192](
         comptime for sub in range(2):
             comptime level = 2 * pair + sub
             var raw = D2(c[2 * sub], c[2 * sub + 1])
-            var st = stats.unsafe_load[width=4](4 * (member * LEVELS + level))
+            var st = s_stats[level]
             var innov = dd_mul(dd_add(raw, -D2(st[0], st[1])), D2(st[2], st[3]))
             var old = (member * 2 * LEVELS + level) * PIXELS + pixel
             var recent = old + LEVELS * PIXELS
             var previous = get(state, recent)
-            var value = dd_mul(get(params, 12 + 3 * level), previous)
-            value = dd_add(value, dd_mul(get(params, 12 + 3 * level + 1), get(state, old)))
-            value = dd_add(value, dd_mul(get(params, 12 + 3 * level + 2), innov))
+            var value = dd_mul(s_params[12 + 3 * level], previous)
+            value = dd_add(value, dd_mul(s_params[12 + 3 * level + 1], get(state, old)))
+            value = dd_add(value, dd_mul(s_params[12 + 3 * level + 2], innov))
             put(state, old, previous)
             put(state, recent, value)
-            result = dd_add(result, dd_add(dd_mul(value, get(params, 6 + level)), get(params, level)))
+            result = dd_add(result, dd_add(dd_mul(value, s_params[6 + level]), s_params[level]))
     put(field, i, result)
 
 
@@ -639,18 +648,20 @@ def radix_scan_tiles[SIZE: Int = 192](tile_hist: U32Ptr):
         var c = tile_hist[idx]
         tile_hist[idx] = sum
         sum += c
-    var s = unsafe_stack_allocation[256, UInt32, address_space=.SHARED]()
-    s[b] = sum
+    var sw = unsafe_stack_allocation[8, UInt32, address_space=.SHARED]()
+    var lane = b & 31
+    var wid = b >> 5
+    var wscan = warp.prefix_sum[exclusive=True](sum)
+    if lane == 31:
+        sw[wid] = wscan + sum
     barrier()
-    comptime for step in range(8):
-        comptime off = 1 << step
-        var v = s[b]
-        if b >= off:
-            v += s[b - off]
-        barrier()
-        s[b] = v
-        barrier()
-    var bucket_offset = s[b] - sum
+    if wid == 0:
+        var wv = sw[lane] if lane < 8 else UInt32(0)
+        var ws = warp.prefix_sum[exclusive=True](wv)
+        if lane < 8:
+            sw[lane] = ws
+    barrier()
+    var bucket_offset = wscan + sw[wid]
     for tile in range(TILES):
         var idx = base + tile * 256 + b
         tile_hist[idx] += bucket_offset
@@ -707,20 +718,23 @@ def radix_scatter[SIZE: Int = 192](
         comptime for b in range(16):
             scount[b * 256 + t] = c[b]
         barrier()
-        var my_sum = UInt16(0)
+        var my_sum = UInt32(0)
         comptime for j in range(16):
-            my_sum += scount[16 * t + j]
-        sblock[t] = my_sum
+            my_sum += UInt32(scount[16 * t + j])
+        var sw = unsafe_stack_allocation[8, UInt32, address_space=.SHARED]()
+        var lane = t & 31
+        var wid = t >> 5
+        var wscan = warp.prefix_sum[exclusive=True](my_sum)
+        if lane == 31:
+            sw[wid] = wscan + my_sum
         barrier()
-        comptime for step in range(8):
-            comptime off = 1 << step
-            var v = sblock[t]
-            if t >= off:
-                v += sblock[t - off]
-            barrier()
-            sblock[t] = v
-            barrier()
-        var run = sblock[t] - my_sum
+        if wid == 0:
+            var wv = sw[lane] if lane < 8 else UInt32(0)
+            var ws = warp.prefix_sum[exclusive=True](wv)
+            if lane < 8:
+                sw[lane] = ws
+        barrier()
+        var run = UInt16(wscan + sw[wid])
         comptime for j in range(16):
             var v = scount[16 * t + j]
             scount[16 * t + j] = run
@@ -815,16 +829,64 @@ def apply_mask_radix_init_dry[SIZE: Int = 192](
         put(field, i, value)
         keys[i] = f32_to_sortable_u32(value[0])
         indices[i] = Int32(i % PIXELS)
-    var s = unsafe_stack_allocation[256, Int32, address_space=.SHARED]()
-    s[t] = is_dry
+    var sw = unsafe_stack_allocation[8, Int32, address_space=.SHARED]()
+    var lane = t & 31
+    var wid = t >> 5
+    var wsum = warp.sum(is_dry)
+    if lane == 0:
+        sw[wid] = wsum
     barrier()
-    comptime for stage in range(8):
-        comptime half = 128 >> stage
-        if t < half:
-            s[t] += s[t + half]
-        barrier()
-    if t == 0 and s[0] > 0:
-        _ = Atomic.fetch_add(dry + m, s[0])
+    if wid == 0:
+        var v = sw[lane] if lane < 8 else Int32(0)
+        var bsum = warp.sum(v)
+        if lane == 0 and bsum > 0:
+            _ = Atomic.fetch_add(dry + m, bsum)
+
+
+def mask_rows_coalesced[SIZE: Int = 192](
+    field: FPtr, distance: IPtr, threshold_hi: Float32, threshold_lo: Float32,
+):
+    """Coalesced 16-row tile horizontal L1 distance sweep in Int16 shared memory."""
+    comptime N = SIZE
+    comptime ROWS = 16
+    var t = thread_idx.x
+    var row_group = block_idx.x * ROWS
+    var sdist = unsafe_stack_allocation[ROWS * N, Int16, address_space=.SHARED]()
+    var thr = D2(threshold_hi, threshold_lo)
+    var r_ld = t >> 4
+    var x0 = t & 15
+    var g_row_base = (row_group + r_ld) * N
+    var s_row_base = r_ld * N
+    for x in range(x0, N, 16):
+        var d = Int16(0) if not less(get(field, g_row_base + x), thr) else Int16(16384)
+        sdist[s_row_base + x] = d
+    barrier()
+    if t < ROWS:
+        var sb = t * N
+        var d = Int16(16384)
+        for x in range(N):
+            var v = sdist[sb + x]
+            d = Int16(0) if v == 0 else min(Int16(16384), d + Int16(1))
+            sdist[sb + x] = d
+        d = Int16(16384)
+        for xx in range(N):
+            var x = N - 1 - xx
+            d = min(sdist[sb + x], d + Int16(1))
+            sdist[sb + x] = d
+    barrier()
+    for x in range(x0, N, 16):
+        var v = Int32(sdist[s_row_base + x])
+        if v >= 16384:
+            v = Int32(100000)
+        distance[g_row_base + x] = v
+
+
+def copy_eps[SIZE: Int = 192](eps_src: FPtr, params: FPtr, members: Int32):
+    comptime PIXELS = SIZE * SIZE
+    comptime PARAM_EPS = 60 + 10 * PIXELS
+    var i = global_idx.x
+    if i < Int(members) * 4:
+        params[PARAM_EPS + i] = eps_src[i]
 
 
 def apply_mask_radix_init[SIZE: Int = 192](

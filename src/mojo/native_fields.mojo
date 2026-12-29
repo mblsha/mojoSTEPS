@@ -37,6 +37,46 @@ def sum_values(values: F64Ptr, count: Int) -> Float64:
     return result
 
 
+def sum_and_sumsq(values: F64Ptr, count: Int) -> Tuple[Float64, Float64]:
+    if count < 8:
+        var s = -0.0
+        var q = -0.0
+        for i in range(count):
+            var v = values[unsafe_offset=i]
+            s += v
+            q += v * v
+        return s, q
+    if count > 128:
+        var half = count // 2
+        half -= half % 8
+        var s0, q0 = sum_and_sumsq(values, half)
+        var s1, q1 = sum_and_sumsq(values + half, count - half)
+        return s0 + s1, q0 + q1
+    var v0 = values.unsafe_load[width=4](0)
+    var v1 = values.unsafe_load[width=4](4)
+    var s0 = v0
+    var s1 = v1
+    var q0 = v0 * v0
+    var q1 = v1 * v1
+    var i = 8
+    while i <= count - 8:
+        var a0 = values.unsafe_load[width=4](i)
+        var a1 = values.unsafe_load[width=4](i + 4)
+        s0 += a0
+        s1 += a1
+        q0 += a0 * a0
+        q1 += a1 * a1
+        i += 8
+    var s = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
+    var q = ((q0[0] + q0[1]) + (q0[2] + q0[3])) + ((q1[0] + q1[1]) + (q1[2] + q1[3]))
+    while i < count:
+        var v = values[unsafe_offset=i]
+        s += v
+        q += v * v
+        i += 1
+    return s, q
+
+
 def sum_sq_diff(values: F64Ptr, count: Int, mean: Float64) -> Float64:
     if count < 8:
         var total = -0.0
@@ -216,6 +256,88 @@ def align[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, steps: Int, output:
                     vx = Float64(Float32(vx))
                     vy = Float64(Float32(vy))
             output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, low)
+
+
+@inline(.always)
+def bilinear_perturbed_nearest[SIZE: Int = 192](
+    vx_arr: F64Ptr, vy_arr: F64Ptr, dx_arr: F64Ptr, dy_arr: F64Ptr,
+    x: Float64, y: Float64, along: Float64, across: Float64,
+) -> Tuple[Float64, Float64]:
+    comptime N = SIZE
+    comptime N_F = Float64(N - 1)
+    var xx = max(0.0, min(N_F, x))
+    var yy = max(0.0, min(N_F, y))
+    var ix = Int(floor(xx))
+    var iy = Int(floor(yy))
+    var ix1 = min(ix + 1, N - 1)
+    var iy1 = min(iy + 1, N - 1)
+    var fx = xx - Float64(ix)
+    var fy = yy - Float64(iy)
+    var rx = 1.0 - fx
+    var ry = 1.0 - fy
+    var w00 = ry * rx
+    var w01 = ry * fx
+    var w10 = fy * rx
+    var w11 = fy * fx
+    var i00 = iy * N + ix
+    var i01 = iy * N + ix1
+    var i10 = iy1 * N + ix
+    var i11 = iy1 * N + ix1
+    var bvx = vx_arr[unsafe_offset=i00] * w00 + vx_arr[unsafe_offset=i01] * w01 + vx_arr[unsafe_offset=i10] * w10 + vx_arr[unsafe_offset=i11] * w11
+    var bvy = vy_arr[unsafe_offset=i00] * w00 + vy_arr[unsafe_offset=i01] * w01 + vy_arr[unsafe_offset=i10] * w10 + vy_arr[unsafe_offset=i11] * w11
+    var ddx = dx_arr[unsafe_offset=i00] * w00 + dx_arr[unsafe_offset=i01] * w01 + dx_arr[unsafe_offset=i10] * w10 + dx_arr[unsafe_offset=i11] * w11
+    var ddy = dy_arr[unsafe_offset=i00] * w00 + dy_arr[unsafe_offset=i01] * w01 + dy_arr[unsafe_offset=i10] * w10 + dy_arr[unsafe_offset=i11] * w11
+    return bvx + (along * ddx - across * ddy), bvy + (along * ddy + across * ddx)
+
+
+def advect_perturbed[SIZE: Int = 192](
+    source: F64Ptr, velocity: F64Ptr, direction: F64Ptr,
+    along: Float64, across: Float64, displacement: F64Ptr,
+    first: Bool, output: F64Ptr,
+):
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    var outside = nan[DType.float64]()
+    var vel_y = velocity + PIXELS
+    var dir_y = direction + PIXELS
+    var disp_y = displacement + PIXELS
+    if first:
+        for iy in range(N):
+            var y = Float64(iy)
+            var row = iy * N
+            for ix in range(N):
+                var i = row + ix
+                var x = Float64(ix)
+                var ddx = direction[unsafe_offset=i]
+                var ddy = dir_y[unsafe_offset=i]
+                var vx = velocity[unsafe_offset=i] + (along * ddx - across * ddy)
+                var vy = vel_y[unsafe_offset=i] + (along * ddy + across * ddx)
+                var hx = x - vx * 0.5
+                var hy = y - vy * 0.5
+                var dvx, dvy = bilinear_perturbed_nearest[SIZE](velocity, vel_y, direction, dir_y, hx, hy, along, across)
+                var dx = -dvx
+                var dy = -dvy
+                displacement[unsafe_offset=i] = dx
+                disp_y[unsafe_offset=i] = dy
+                output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
+    else:
+        for iy in range(N):
+            var y = Float64(iy)
+            var row = iy * N
+            for ix in range(N):
+                var i = row + ix
+                var x = Float64(ix)
+                var dx = displacement[unsafe_offset=i]
+                var dy = disp_y[unsafe_offset=i]
+                var vx, vy = bilinear_perturbed_nearest[SIZE](velocity, vel_y, direction, dir_y, x + dx, y + dy, along, across)
+                var hx = x + (dx - vx * 0.5)
+                var hy = y + (dy - vy * 0.5)
+                var dvx, dvy = bilinear_perturbed_nearest[SIZE](velocity, vel_y, direction, dir_y, hx, hy, along, across)
+                dx -= dvx
+                dy -= dvy
+                displacement[unsafe_offset=i] = dx
+                disp_y[unsafe_offset=i] = dy
+                output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
 
 
 def advect[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, displacement: F64Ptr, first: Bool, output: F64Ptr):

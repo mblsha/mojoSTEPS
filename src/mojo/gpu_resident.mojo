@@ -35,7 +35,7 @@ from gpu_fields import (
     local_sort, merge_sort, merge_sorted_tiles, cdf_match, prepare_cdf, apply_cdf,
     radix_init, radix_hist, radix_scan_tiles, radix_scatter, radix_fixup_ties, apply_cdf_radix,
     apply_mask_radix_init, apply_mask_radix_init_dry, perturb_scaled, advection_fused,
-    mask_rows, mask_columns, perturb, advection,
+    mask_rows, mask_rows_coalesced, mask_columns, perturb, advection, copy_eps,
 )
 
 
@@ -110,6 +110,10 @@ struct GpuResidentWorkspace[SIZE: Int](Movable):
     var host_filters: List[Float32]
     var host_params: List[Float32]
     var host_initial: List[Float32]
+    var host_rng_state: List[UInt32]
+    var host_rng_position: List[Int32]
+    var host_eps: List[Float32]
+    var eps_gpu: DeviceBuffer[DType.float32]
 
     def __init__(
         out self, members: Int, leads: Int, workers: Int,
@@ -142,6 +146,10 @@ struct GpuResidentWorkspace[SIZE: Int](Movable):
         self.host_filters = List[Float32](length=2 * LEVELS * Self.PIXELS, fill=0)
         self.host_params = List[Float32](length=Self.PARAM_EPS + 4 * members, fill=0)
         self.host_initial = List[Float32](length=2 * (2 * LEVELS + 1) * Self.PIXELS, fill=0)
+        self.host_rng_state = List[UInt32](length=members * 624, fill=0)
+        self.host_rng_position = List[Int32](length=members, fill=0)
+        self.host_eps = List[Float32](length=4 * members, fill=0)
+        self.eps_gpu = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members)
 
 
 def destroy_gpu_workspace[SIZE: Int](raw: Pointer[NoneType, MutUntrackedOrigin]):
@@ -280,14 +288,39 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
                 return 2
 
         if GPU_SEED:
-            gpu.context.enqueue_function[initialize_random[SIZE]](ws.rng_state_gpu, ws.motion_state_gpu, ws.rng_position_gpu, ws.params_gpu, seed, Int32(members), grid_dim=1, block_dim=1)
+            # Fast CPU MT19937 seeding (~0.15ms vs ~35ms on 1 GPU thread), then upload 240 KiB.
+            var hrs = ws.host_rng_state.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var hrp = ws.host_rng_position.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var heps = ws.host_eps.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var next_seed = seed
+            for m in range(members):
+                var rng = MT19937(next_seed)
+                next_seed = rng.below(UInt32(1000000000))
+                var motion = MT19937(next_seed)
+                next_seed = motion.below(UInt32(1000000000))
+                var e0 = motion.laplace()
+                var e1 = motion.laplace()
+                var h0 = Float32(e0)
+                var h1 = Float32(e1)
+                heps[unsafe_offset=4 * m] = h0
+                heps[unsafe_offset=4 * m + 1] = Float32(e0 - Float64(h0))
+                heps[unsafe_offset=4 * m + 2] = h1
+                heps[unsafe_offset=4 * m + 3] = Float32(e1 - Float64(h1))
+                var rs = rng.state.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+                for i in range(624):
+                    hrs[unsafe_offset=m * 624 + i] = rs[unsafe_offset=i]
+                hrp[unsafe_offset=m] = Int32(rng.position)
+            ws.rng_state_gpu.enqueue_copy_from(ws.host_rng_state)
+            ws.rng_position_gpu.enqueue_copy_from(ws.host_rng_position)
+            ws.eps_gpu.enqueue_copy_from(ws.host_eps)
+            gpu.context.enqueue_function[copy_eps[SIZE]](ws.eps_gpu, ws.params_gpu, Int32(members), grid_dim=(4 * members + 255) // 256, block_dim=256)
         else:
             ws.rng_state_gpu.enqueue_copy_from(rng_state)
             ws.rng_position_gpu.enqueue_copy_from(rng_position)
 
         var cached = ws.readback.pointer
         gpu.context.enqueue_function[initialize_members[SIZE]](ws.initial_gpu, ws.state, ws.field, ws.displacement, Int32(members), grid_dim=(members * 2 * LEVELS * PIXELS + 255) // 256, block_dim=256)
-        gpu.context.enqueue_function[mask_rows[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * N // 64, block_dim=64)
+        gpu.context.enqueue_function[mask_rows_coalesced[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
         gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
         var rp = rngs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var host_input = gpu.host_input.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
@@ -349,7 +382,7 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             gpu.context.enqueue_function[prepare_cdf[SIZE]](ws.dry, ws.params_gpu, ws.cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
             gpu.context.enqueue_function[apply_cdf_radix[SIZE]](ws.field, ws.indices0, ws.lows, ws.params_gpu, ws.cutoffs, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 8)
-            gpu.context.enqueue_function[mask_rows[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * N // 64, block_dim=64)
+            gpu.context.enqueue_function[mask_rows_coalesced[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
             gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
             timer.mark(gpu.context, 9)
             var minutes = Float64(lead + 1) * options.timestep

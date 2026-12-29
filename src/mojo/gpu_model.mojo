@@ -402,6 +402,7 @@ struct GpuModel[SIZE: Int = 192](Movable):
     var keys1: DeviceBuffer[DType.float32]
     var indices0: DeviceBuffer[DType.int32]
     var indices1: DeviceBuffer[DType.int32]
+    var status: DeviceBuffer[DType.int32]
 
     def __init__(out self, mut gpu: GpuNoise[Self.SIZE], input: F64Ptr, velocity: F64Ptr, initial: DeviceBuffer[DType.float32], params: DeviceBuffer[DType.float32], v32: Int32) raises:
         var host_source = List[Float32](length=10 * Self.PIXELS, fill=0)
@@ -443,6 +444,7 @@ struct GpuModel[SIZE: Int = 192](Movable):
         self.keys1 = gpu.context.enqueue_create_buffer[DType.float32](2 * Self.PIXELS)
         self.indices0 = gpu.context.enqueue_create_buffer[DType.int32](Self.PIXELS)
         self.indices1 = gpu.context.enqueue_create_buffer[DType.int32](Self.PIXELS)
+        self.status = gpu.context.enqueue_create_buffer[DType.int32](1)
         self.fit(gpu.context, gpu.forward_twiddles, gpu.inverse_twiddles, gpu.filters, initial, params, v32)
         _ = host_source
         _ = host_constants
@@ -503,8 +505,7 @@ struct GpuModel[SIZE: Int = 192](Movable):
             else:
                 context.enqueue_function[merge_sorted_tiles[Self.SIZE]](self.keys1, self.indices1, self.keys0, self.indices0, Int32(1024 << stage), Int32(Self.PIXELS), grid_dim=Self.PIXELS//1024, block_dim=256)
         context.enqueue_function[finish_model[Self.SIZE]](self.normalized, self.keys0, initial, params, self.source, grid_dim=2*LEVELS*Self.PIXELS//256, block_dim=256)
-        var status = context.enqueue_create_buffer[DType.int32](1)
-        context.enqueue_function[validate_model](params, status, grid_dim=1, block_dim=1)
-        with status.map_to_host() as host_status:
+        context.enqueue_function[validate_model](params, self.status, grid_dim=1, block_dim=1)
+        with self.status.map_to_host() as host_status:
             self.valid = host_status[0] != 0
         context.synchronize()

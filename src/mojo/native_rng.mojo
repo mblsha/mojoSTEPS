@@ -27,12 +27,27 @@ struct MT19937(Movable):
     @inline(.always)
     def twist(mut self):
         var s = self.state.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        for i in range(227):
+        comptime UPPER = SIMD[DType.uint32, 4](0x80000000)
+        comptime LOWER = SIMD[DType.uint32, 4](0x7fffffff)
+        comptime MATRIX_A = SIMD[DType.uint32, 4](0x9908b0df)
+        comptime ONE = SIMD[DType.uint32, 4](1)
+        var i = 0
+        while i <= 223:
+            var y = (s.unsafe_load[width=4](i) & UPPER) | (s.unsafe_load[width=4](i + 1) & LOWER)
+            s.unsafe_store[width=4](i, s.unsafe_load[width=4](i + 397) ^ (y >> 1) ^ (MATRIX_A * (y & ONE)))
+            i += 4
+        while i < 227:
             var value = (s[unsafe_offset=i] & UInt32(0x80000000)) | (s[unsafe_offset=i + 1] & UInt32(0x7fffffff))
             s[unsafe_offset=i] = s[unsafe_offset=i + 397] ^ (value >> 1) ^ (UInt32(0x9908b0df) * (value & 1))
-        for i in range(227, 623):
+            i += 1
+        while i <= 619:
+            var y = (s.unsafe_load[width=4](i) & UPPER) | (s.unsafe_load[width=4](i + 1) & LOWER)
+            s.unsafe_store[width=4](i, s.unsafe_load[width=4](i - 227) ^ (y >> 1) ^ (MATRIX_A * (y & ONE)))
+            i += 4
+        while i < 623:
             var value = (s[unsafe_offset=i] & UInt32(0x80000000)) | (s[unsafe_offset=i + 1] & UInt32(0x7fffffff))
             s[unsafe_offset=i] = s[unsafe_offset=i - 227] ^ (value >> 1) ^ (UInt32(0x9908b0df) * (value & 1))
+            i += 1
         var last = (s[unsafe_offset=623] & UInt32(0x80000000)) | (s[unsafe_offset=0] & UInt32(0x7fffffff))
         s[unsafe_offset=623] = s[unsafe_offset=396] ^ (last >> 1) ^ (UInt32(0x9908b0df) * (last & 1))
         self.position = 0

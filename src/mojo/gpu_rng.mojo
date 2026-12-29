@@ -7,6 +7,7 @@ from std.math import sqrt
 from std.memory import bitcast
 from std.memory import unsafe_stack_allocation
 from max.gpu import block_idx, thread_idx
+from max.gpu.primitives import warp
 from max.gpu.sync import barrier
 from gpu_fft import D2, dd_add, dd_mul
 from gpu_noise import dd_div
@@ -71,8 +72,11 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
     var t = thread_idx.x
     var old = unsafe_stack_allocation[624, UInt32, address_space=.SHARED]()
     var next = unsafe_stack_allocation[624, UInt32, address_space=.SHARED]()
-    var prefix = unsafe_stack_allocation[256, Int32, address_space=.SHARED]()
+    var swarp = unsafe_stack_allocation[8, Int32, address_space=.SHARED]()
+    var total_valid = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
     var used = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
+    var lane = t & 31
+    var wid = t >> 5
     for i in range(t, 624, 256):
         old[i] = states[m * 624 + i]
     var position = Int(positions[m])
@@ -118,17 +122,19 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
             y = dd_add(dd_mul(uniform(words[2], words[3]), D2(2, 0)), D2(-1, 0))
             radius = dd_add(dd_mul(x, x), dd_mul(y, y))
             valid = radius[0] > 0 and (radius[0] < 1 or (radius[0] == 1 and radius[1] < 0))
-        prefix[t] = Int32(valid)
+        var wscan = warp.prefix_sum[exclusive=False](Int32(valid))
+        if lane == 31:
+            swarp[wid] = wscan
         barrier()
-        comptime for stage in range(8):
-            comptime offset = 1 << stage
-            var v = prefix[t]
-            if t >= offset:
-                v += prefix[t - offset]
-            barrier()
-            prefix[t] = v
-            barrier()
-        var rank = Int(prefix[t]) - 1
+        if wid == 0:
+            var wv = swarp[lane] if lane < 8 else Int32(0)
+            var ws = warp.prefix_sum[exclusive=True](wv)
+            if lane < 8:
+                swarp[lane] = ws
+            if lane == 7:
+                total_valid[0] = ws + wv
+        barrier()
+        var rank = Int(wscan + swarp[wid]) - 1
         if valid and produced + rank < PIXELS // 2:
             var scale = dd_sqrt(dd_div(dd_mul(D2(-2, 0), dd_log(radius)), radius))
             var first = dd_mul(scale, y)
@@ -152,7 +158,7 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
             if produced + rank + 1 == PIXELS // 2:
                 used[0] = Int32((t + 1) * 4)
         barrier()
-        produced += Int(prefix[255])
+        produced += Int(total_valid[0])
         if produced >= PIXELS // 2:
             var consumed = position + Int(used[0])
             if consumed <= 624:
