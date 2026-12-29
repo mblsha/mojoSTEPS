@@ -405,7 +405,7 @@ def bilinear_interleaved_nearest[SIZE: Int = 192](
 
 
 def advect_interleaved[SIZE: Int = 192](
-    source: F64Ptr, pv: F64Ptr, displacement: F64Ptr, first: Bool, output: F64Ptr,
+    source: F64Ptr, pv: F64Ptr, displacement: F64Ptr, first: Bool, save_disp: Bool, output: F64Ptr,
 ):
     """Advect using interleaved [vx, vy] velocity pairs (128-bit NEON loads) and 4-wide SIMD coords."""
     comptime N = SIZE
@@ -461,8 +461,9 @@ def advect_interleaved[SIZE: Int = 192](
                     )
                     dx[lane] = -dv[0]
                     dy[lane] = -dv[1]
-                displacement.unsafe_store[width=4](i, dx)
-                disp_y.unsafe_store[width=4](i, dy)
+                if save_disp:
+                    displacement.unsafe_store[width=4](i, dx)
+                    disp_y.unsafe_store[width=4](i, dy)
                 var sx = xv + dx
                 var sy = yv + dy
                 var out_v = SIMD[DType.float64, 4](outside)
@@ -561,8 +562,9 @@ def advect_interleaved[SIZE: Int = 192](
                     )
                     dx[lane] -= dv[0]
                     dy[lane] -= dv[1]
-                displacement.unsafe_store[width=4](i, dx)
-                disp_y.unsafe_store[width=4](i, dy)
+                if save_disp:
+                    displacement.unsafe_store[width=4](i, dx)
+                    disp_y.unsafe_store[width=4](i, dy)
                 var sx = xv + dx
                 var sy = yv + dy
                 var out_v = SIMD[DType.float64, 4](outside)
@@ -641,9 +643,9 @@ def advect[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, displacement: F64P
 
 
 def dilated_mask_u8[SIZE: Int = 192](
-    field: F64Ptr, output: U8Ptr, distance: I16Ptr, threshold: Float64 = 10.0, radius: Int = 4,
+    field: F64Ptr, output: U8Ptr, distance: I32Ptr, threshold: Float64 = 10.0, radius: Int = 4,
 ):
-    """L1 distance transform using Int16 distance (L2-resident) emitting 1-byte UInt8 mask (0..11, 255=NaN)."""
+    """L1 distance transform using native 32-bit Int32 distance emitting 1-byte UInt8 mask (0..11, 255=NaN)."""
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE
     var has_wet = False
@@ -655,47 +657,47 @@ def dilated_mask_u8[SIZE: Int = 192](
         for i in range(PIXELS):
             output[unsafe_offset=i] = UInt8(255)
         return
-    var d0 = Int16(0) if field[unsafe_offset=0] >= threshold else Int16(16384)
+    var d0 = Int32(0) if field[unsafe_offset=0] >= threshold else Int32(100000)
     distance[unsafe_offset=0] = d0
     for x in range(1, N):
-        d0 = Int16(0) if field[unsafe_offset=x] >= threshold else d0 + Int16(1)
+        d0 = Int32(0) if field[unsafe_offset=x] >= threshold else d0 + Int32(1)
         distance[unsafe_offset=x] = d0
     for y in range(1, N):
         var row = y * N
         var prev = row - N
-        var v = Int16(0) if field[unsafe_offset=row] >= threshold else min(Int16(16384), distance[unsafe_offset=prev] + Int16(1))
+        var v = Int32(0) if field[unsafe_offset=row] >= threshold else min(Int32(100000), distance[unsafe_offset=prev] + Int32(1))
         distance[unsafe_offset=row] = v
         for x in range(1, N):
             var i = row + x
             if field[unsafe_offset=i] >= threshold:
-                v = Int16(0)
+                v = Int32(0)
             else:
-                v = min(v + Int16(1), distance[unsafe_offset=prev + x] + Int16(1))
+                v = min(v + Int32(1), distance[unsafe_offset=prev + x] + Int32(1))
             distance[unsafe_offset=i] = v
-    var base_r = Int16(radius + 11)
+    var base_r = Int32(radius + 11)
     var last_row = (N - 1) * N
     var v_last = distance[unsafe_offset=last_row + N - 1]
-    output[unsafe_offset=last_row + N - 1] = UInt8(max(Int16(0), min(Int16(11), base_r - v_last)))
+    output[unsafe_offset=last_row + N - 1] = UInt8(max(Int32(0), min(Int32(11), base_r - v_last)))
     for xx in range(1, N):
         var x = N - 1 - xx
         var i = last_row + x
-        v_last = min(distance[unsafe_offset=i], v_last + Int16(1))
+        v_last = min(distance[unsafe_offset=i], v_last + Int32(1))
         distance[unsafe_offset=i] = v_last
-        output[unsafe_offset=i] = UInt8(max(Int16(0), min(Int16(11), base_r - v_last)))
+        output[unsafe_offset=i] = UInt8(max(Int32(0), min(Int32(11), base_r - v_last)))
     for yy in range(1, N):
         var y = N - 1 - yy
         var row = y * N
         var next = row + N
         var i_end = row + N - 1
-        var v = min(distance[unsafe_offset=i_end], distance[unsafe_offset=next + N - 1] + Int16(1))
+        var v = min(distance[unsafe_offset=i_end], distance[unsafe_offset=next + N - 1] + Int32(1))
         distance[unsafe_offset=i_end] = v
-        output[unsafe_offset=i_end] = UInt8(max(Int16(0), min(Int16(11), base_r - v)))
+        output[unsafe_offset=i_end] = UInt8(max(Int32(0), min(Int32(11), base_r - v)))
         for xx in range(1, N):
             var x = N - 1 - xx
             var i = row + x
-            v = min(distance[unsafe_offset=i], min(v + Int16(1), distance[unsafe_offset=next + x] + Int16(1)))
+            v = min(distance[unsafe_offset=i], min(v + Int32(1), distance[unsafe_offset=next + x] + Int32(1)))
             distance[unsafe_offset=i] = v
-            output[unsafe_offset=i] = UInt8(max(Int16(0), min(Int16(11), base_r - v)))
+            output[unsafe_offset=i] = UInt8(max(Int32(0), min(Int32(11), base_r - v)))
 
 
 def dilated_mask_i32[SIZE: Int = 192](field: F64Ptr, output: F64Ptr, distance: I32Ptr, threshold: Float64 = 10.0, radius: Int = 4):

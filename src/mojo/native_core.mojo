@@ -464,7 +464,6 @@ struct MemberWorkspace[SIZE: Int = 192](Movable):
     var field: List[Float64]
     var matched: List[Float64]
     var mask: List[UInt8]
-    var dist16: List[Int16]
     var displacement: List[Float64]
     var perturbed_velocity: List[Float64]
     var keys0: List[UInt64]
@@ -479,7 +478,6 @@ struct MemberWorkspace[SIZE: Int = 192](Movable):
         self.field = List[Float64](length=Self.PIXELS, fill=0)
         self.matched = List[Float64](length=Self.PIXELS, fill=0)
         self.mask = List[UInt8](length=Self.PIXELS, fill=0)
-        self.dist16 = List[Int16](length=Self.PIXELS, fill=0)
         self.displacement = List[Float64](length=2 * Self.PIXELS, fill=0)
         self.perturbed_velocity = List[Float64](length=2 * Self.PIXELS, fill=0)
         self.keys0 = List[UInt64](length=Self.PIXELS, fill=0)
@@ -514,7 +512,6 @@ def simulate_member_ws[SIZE: Int = 192](
     _ = rng.below(UInt32(1000000000))
     var state_ptr = data(ws.state)
     var mask_ptr = ws.mask.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var dist16_ptr = ws.dist16.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var disp_ptr = data(ws.displacement)
     var i_init = 0
     while i_init <= 2 * LEVELS * PIXELS - 4:
@@ -526,13 +523,9 @@ def simulate_member_ws[SIZE: Int = 192](
     var i_m = 0
     while i_m <= PIXELS - 4:
         mask_ptr.unsafe_store[width=4](i_m, initial_mask.unsafe_load[width=4](i_m))
-        disp_ptr.store[width=4](i_m, SIMD[DType.float64, 4](0))
-        disp_ptr.store[width=4](PIXELS + i_m, SIMD[DType.float64, 4](0))
         i_m += 4
     while i_m < PIXELS:
         mask_ptr[unsafe_offset=i_m] = initial_mask[unsafe_offset=i_m]
-        disp_ptr[unsafe_offset=i_m] = 0.0
-        disp_ptr[unsafe_offset=PIXELS + i_m] = 0.0
         i_m += 1
     var sp = data(ws.spectrum)
     var fc = data(ws.fft.complex)
@@ -599,13 +592,15 @@ def simulate_member_ws[SIZE: Int = 192](
             var mean_v = SIMD[DType.float64, 4](means[unsafe_offset=level])
             var old_ptr = state_ptr + (old_slot * LEVELS + level) * PIXELS
             var rec_ptr = state_ptr + (rec_slot * LEVELS + level) * PIXELS
+            var save_state = lead + 1 < leads
             if level == 0:
                 var p = 0
                 while p <= PIXELS - 4:
                     var recent = rec_ptr.unsafe_load[width=4](p)
                     var n_val = fr.unsafe_load[width=4](p) - nm_v
                     var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
-                    old_ptr.unsafe_store[width=4](p, val)
+                    if save_state:
+                        old_ptr.unsafe_store[width=4](p, val)
                     fld.unsafe_store[width=4](p, val * dev_v + mean_v)
                     p += 4
             elif level == LEVELS - 1:
@@ -615,7 +610,8 @@ def simulate_member_ws[SIZE: Int = 192](
                     var recent = rec_ptr.unsafe_load[width=4](p)
                     var n_val = fr.unsafe_load[width=4](p) - nm_v
                     var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
-                    old_ptr.unsafe_store[width=4](p, val)
+                    if save_state:
+                        old_ptr.unsafe_store[width=4](p, val)
                     var acc = fld.unsafe_load[width=4](p) + (val * dev_v + mean_v)
                     fld.unsafe_store[width=4](p, acc)
                     low_v = min(low_v, acc)
@@ -627,7 +623,8 @@ def simulate_member_ws[SIZE: Int = 192](
                     var recent = rec_ptr.unsafe_load[width=4](p)
                     var n_val = fr.unsafe_load[width=4](p) - nm_v
                     var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
-                    old_ptr.unsafe_store[width=4](p, val)
+                    if save_state:
+                        old_ptr.unsafe_store[width=4](p, val)
                     fld.unsafe_store[width=4](p, fld.unsafe_load[width=4](p) + (val * dev_v + mean_v))
                     p += 4
         comptime if CPU_PROFILE:
@@ -639,7 +636,8 @@ def simulate_member_ws[SIZE: Int = 192](
             var now = perf_counter_ns()
             t_cdf += now - t_start
             t_start = now
-        dilated_mask_u8[SIZE](mtd, mask_ptr, dist16_ptr, options.precip_thr, options.mask_radius())
+        if lead + 1 < leads:
+            dilated_mask_u8[SIZE](mtd, mask_ptr, ix0, options.precip_thr, options.mask_radius())
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_mask += now - t_start
@@ -662,7 +660,7 @@ def simulate_member_ws[SIZE: Int = 192](
             pv.unsafe_store[width=2](2 * (iv + 2), SIMD[DType.float64, 2](px[2], py[2]))
             pv.unsafe_store[width=2](2 * (iv + 3), SIMD[DType.float64, 2](px[3], py[3]))
             iv += 4
-        advect_interleaved[SIZE](mtd, pv, disp_ptr, lead == 0, output + lead * PIXELS)
+        advect_interleaved[SIZE](mtd, pv, disp_ptr, lead == 0, lead + 1 < leads, output + lead * PIXELS)
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_advect += now - t_start
@@ -703,7 +701,7 @@ def forecast_native[SIZE: Int = 192](
         if not isfinite(model.coefficients[i]):
             return 2
     var initial_mask = List[UInt8](length=PIXELS, fill=0)
-    var init_dist = List[Int16](length=PIXELS, fill=0)
+    var init_dist = List[Int32](length=PIXELS, fill=0)
     dilated_mask_u8[SIZE](
         input + 2 * PIXELS,
         initial_mask.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),

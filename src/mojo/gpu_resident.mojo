@@ -324,7 +324,7 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             ws.rng_position_gpu.enqueue_copy_from(rng_position)
 
         var cached = ws.readback.pointer
-        gpu.context.enqueue_function[initialize_members_paired[SIZE]](ws.initial_gpu, ws.state, ws.field, ws.displacement, Int32(members), grid_dim=(members * LEVELS * PIXELS + 255) // 256, block_dim=256)
+        gpu.context.enqueue_function[initialize_members_paired[SIZE]](ws.initial_gpu, ws.state, ws.field, Int32(members), grid_dim=(members * LEVELS * PIXELS + 255) // 256, block_dim=256)
         gpu.context.enqueue_function[mask_rows_coalesced_i16[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
         gpu.context.enqueue_function[mask_columns_u8[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
         var rp = rngs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
@@ -368,7 +368,10 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             timer.mark(gpu.context, 4)
             gpu.context.enqueue_function[cascade_stats_paired[SIZE]](gpu.cascades, ws.cascade_stats, grid_dim=members * LEVELS, block_dim=256)
             timer.mark(gpu.context, 5)
-            gpu.context.enqueue_function[evolve_paired[SIZE]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, ws.block_lows, Int32(lead), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            if lead + 1 < leads:
+                gpu.context.enqueue_function[evolve_paired[SIZE, True]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, ws.block_lows, Int32(lead), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            else:
+                gpu.context.enqueue_function[evolve_paired[SIZE, False]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, ws.block_lows, Int32(lead), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             gpu.context.enqueue_function[field_minimum_from_blocks[SIZE]](ws.block_lows, ws.lows, ws.dry, grid_dim=members, block_dim=256)
             gpu.context.enqueue_function[apply_mask_compact_wet_u8[SIZE]](ws.field, ws.mask, ws.lows, ws.params_gpu, ws.dry, ws.keys0, ws.indices0, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 6)
@@ -387,8 +390,9 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             gpu.context.enqueue_function[prepare_cdf_wet[SIZE]](ws.dry, ws.params_gpu, ws.cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
             gpu.context.enqueue_function[apply_cdf_wet[SIZE]](ws.indices0, ws.dry, ws.params_gpu, ws.cutoffs, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 8)
-            gpu.context.enqueue_function[mask_rows_coalesced_i16[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
-            gpu.context.enqueue_function[mask_columns_u8[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
+            if lead + 1 < leads:
+                gpu.context.enqueue_function[mask_rows_coalesced_i16[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
+                gpu.context.enqueue_function[mask_columns_u8[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
             timer.mark(gpu.context, 9)
             var minutes = Float64(lead + 1) * options.timestep
             var along = (10.88 * pow(minutes, 0.23) - 7.68) * inv_vel_scale

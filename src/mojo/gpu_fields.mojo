@@ -114,9 +114,9 @@ def initialize_members[SIZE: Int = 192](initial: FPtr, state: FPtr, field: FPtr,
 
 
 def initialize_members_paired[SIZE: Int = 192](
-    initial: FPtr, state: FPtr, field: FPtr, displacement: FPtr, count: Int32,
+    initial: FPtr, state: FPtr, field: FPtr, count: Int32,
 ):
-    """Initialize level-paired C4 state layout: (member, slot, pair, pixel) for 128-bit coalesced access."""
+    """Initialize level-paired C4 state layout (displacement is initialized by lead==0 advection)."""
     comptime PIXELS = SIZE * SIZE
     comptime PAIRS = LEVELS // 2
     var i = global_idx.x
@@ -133,8 +133,6 @@ def initialize_members_paired[SIZE: Int = 192](
         state.unsafe_store[width=4](4 * i, SIMD[DType.float32, 4](a[0], a[1], b[0], b[1]))
     if i < Int(count) * PIXELS:
         put(field, i, get(initial, 2 * LEVELS * PIXELS + i % PIXELS))
-        put(displacement, 2 * i, D2(0))
-        put(displacement, 2 * i + 1, D2(0))
 
 
 def pack_vel_dir[SIZE: Int = 192](params: FPtr, vel_dir: FPtr):
@@ -153,7 +151,7 @@ def pack_vel_dir[SIZE: Int = 192](params: FPtr, vel_dir: FPtr):
     vel_dir.unsafe_store[width=4](8 * p + 4, SIMD[DType.float32, 4](dx[0], dx[1], dy[0], dy[1]))
 
 
-def evolve_paired[SIZE: Int = 192](
+def evolve_paired[SIZE: Int = 192, WRITE_STATE: Bool = True](
     state: FPtr, cascades: FPtr, stats: FPtr, params: FPtr, field: FPtr,
     block_lows: FPtr, lead: Int32, count: Int32,
 ):
@@ -199,7 +197,8 @@ def evolve_paired[SIZE: Int = 192](
             val1 = dd_add(val1, dd_mul(s_params[12 + 3 * l1 + 2], innov1))
             result = dd_add(result, dd_add(dd_mul(val1, s_params[6 + l1]), s_params[l1]))
 
-            state.unsafe_store[width=4](4 * (old_base + pair * PIXELS), SIMD[DType.float32, 4](val0[0], val0[1], val1[0], val1[1]))
+            comptime if WRITE_STATE:
+                state.unsafe_store[width=4](4 * (old_base + pair * PIXELS), SIMD[DType.float32, 4](val0[0], val0[1], val1[0], val1[1]))
         put(field, i, result)
     s_min[t] = result
     barrier()
@@ -282,7 +281,7 @@ def advection_fused[SIZE: Int = 192](
     along_h: Float32, along_l: Float32, across_h: Float32, across_l: Float32,
     lead: Int32, leads: Int32, count: Int32,
 ):
-    """Fused perturb + advection: samples L2-resident shared velocity & direction, eliminating perturbed buffer."""
+    """Fused perturb + advection with C4 interleaved displacement (128-bit load/store, skips unused reads/writes)."""
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE
     comptime PARAM_DIR = 60 + 2 * PIXELS
@@ -293,11 +292,14 @@ def advection_fused[SIZE: Int = 192](
         return
     var m = i // PIXELS
     var p = i % PIXELS
-    var base = m * 2 * PIXELS
     var x = D2(Float32(p % N), 0)
     var y = D2(Float32(p // N), 0)
-    var dx = get(displacement, base + p)
-    var dy = get(displacement, base + PIXELS + p)
+    var dx = D2(0)
+    var dy = D2(0)
+    if lead != 0:
+        var dc = displacement.unsafe_load[width=4](4 * i)
+        dx = D2(dc[0], dc[1])
+        dy = D2(dc[2], dc[3])
     var along_m = dd_mul(D2(along_h, along_l), get(params + PARAM_EPS, 2 * m))
     var across_m = dd_mul(D2(across_h, across_l), get(params + PARAM_EPS, 2 * m + 1))
     var vx = D2(0)
@@ -316,8 +318,8 @@ def advection_fused[SIZE: Int = 192](
     sample_perturbed_vel[SIZE](params, hx, hy, along_m, across_m, hvx, hvy)
     dx = dd_add(dx, -hvx)
     dy = dd_add(dy, -hvy)
-    put(displacement, base + p, dx)
-    put(displacement, base + PIXELS + p, dy)
+    if lead + 1 < leads:
+        displacement.unsafe_store[width=4](4 * i, SIMD[DType.float32, 4](dx[0], dx[1], dy[0], dy[1]))
     put(output, (m * Int(leads) + Int(lead)) * PIXELS + p, sample[SIZE](field, m * PIXELS, dd_add(x, dx), dd_add(y, dy), False))
 
 
