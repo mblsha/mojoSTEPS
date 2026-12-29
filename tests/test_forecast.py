@@ -29,6 +29,17 @@ def test_worker_invariance_and_seed(engine):
     assert np.array_equal(a, b, equal_nan=True)
     assert not np.array_equal(a, c, equal_nan=True)
 
+
+def test_dynamic_worker_scaling_invariance():
+    h, v = rain_cells(size=64)
+    from mojosteps import ForecastConfig
+    cfg = ForecastConfig(size=64)
+    engine = Forecast("cpu", config=cfg)
+    ref = engine.forecast(h, v, 2, members=8, workers=1, seed=20260817)
+    for w in (2, 4, 8, 20):
+        actual = engine.forecast(h, v, 2, members=8, workers=w, seed=20260817)
+        assert np.array_equal(ref, actual, equal_nan=True), f"worker={w} diverged"
+
 @pytest.mark.parametrize("option,value", [("members",0),("members",97),("leads",0),("leads",15),
     ("seed",-1),("seed",2**32),("workers",0),("members",1.5),("seed",True)])
 def test_invalid_options(option, value):

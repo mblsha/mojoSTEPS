@@ -73,3 +73,24 @@ def test_gpu_merge_path_order(size, case):
         packed = hi + (values - hi).astype(np.float32).astype(np.float64)
         np.testing.assert_array_equal(actual[0, member].ravel(), packed[order])
         np.testing.assert_array_equal(actual[1, member].ravel(), order)
+
+
+def test_gpu_paired_vs_unpaired_members_and_cache_switch():
+    """Verify paired-member forward FFT matches odd member count and cache survives geometry switches."""
+    from mojosteps import ForecastConfig
+    from mojosteps.synthetic import rain_cells
+    from mojosteps.validation import compare
+
+    h192, v192 = rain_cells(size=192)
+    h64, v64 = rain_cells(size=64)
+    eng = Forecast("gpu")
+    # Odd member count (unpaired forward FFT) vs even member count (paired forward FFT)
+    odd = eng.forecast(h192, v192, 3, members=3, workers=4, seed=20260817, config=ForecastConfig(size=192))
+    even = eng.forecast(h192, v192, 3, members=4, workers=4, seed=20260817, config=ForecastConfig(size=192))
+    res = compare(odd, even[:3])
+    assert res["accepted"], res
+    # Geometry switch 192 -> 64 -> 192 must evict and recreate cached workspace cleanly
+    small = eng.forecast(h64, v64, 2, members=2, workers=2, seed=20260817, config=ForecastConfig(size=64))
+    assert np.isfinite(small).any()
+    even_repeat = eng.forecast(h192, v192, 3, members=4, workers=4, seed=20260817, config=ForecastConfig(size=192))
+    assert np.array_equal(even, even_repeat, equal_nan=True)

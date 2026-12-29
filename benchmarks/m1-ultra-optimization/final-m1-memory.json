@@ -1,0 +1,117 @@
+[
+  {
+    "backend": "cpu",
+    "size": 192,
+    "workers": 1,
+    "times": [
+      2.940312416292727,
+      2.879030999727547
+    ],
+    "samples": 3848,
+    "physical_footprint_peak_gib": 0.431,
+    "rss_peak_gib": 0.449,
+    "metal_allocated_peak_gib": 0.0,
+    "raw_peaks": {
+      "rss_current": 482295808,
+      "rss_lifetime_peak": 482312192,
+      "physical_footprint_current": 462455768,
+      "physical_footprint_lifetime_peak": 462472152,
+      "metal_allocated": 0,
+      "compressed": 0,
+      "graphics_footprint": 0,
+      "graphics_nofootprint": 0
+    }
+  },
+  {
+    "backend": "cpu",
+    "size": 192,
+    "workers": 16,
+    "times": [
+      0.2380200419574976,
+      0.22238387446850538
+    ],
+    "samples": 316,
+    "physical_footprint_peak_gib": 0.544,
+    "rss_peak_gib": 0.563,
+    "metal_allocated_peak_gib": 0.0,
+    "raw_peaks": {
+      "rss_current": 604389376,
+      "rss_lifetime_peak": 604405760,
+      "physical_footprint_current": 584172624,
+      "physical_footprint_lifetime_peak": 584189008,
+      "metal_allocated": 0,
+      "compressed": 0,
+      "graphics_footprint": 0,
+      "graphics_nofootprint": 0
+    }
+  },
+  {
+    "backend": "gpu",
+    "size": 192,
+    "workers": 16,
+    "times": [
+      0.4010891253128648,
+      0.34655625000596046
+    ],
+    "samples": 507,
+    "physical_footprint_peak_gib": 2.058,
+    "rss_peak_gib": 0.854,
+    "metal_allocated_peak_gib": 1.574,
+    "raw_peaks": {
+      "rss_current": 916799488,
+      "rss_lifetime_peak": 916815872,
+      "physical_footprint_current": 2209449472,
+      "physical_footprint_lifetime_peak": 2209465856,
+      "metal_allocated": 1689583616,
+      "compressed": 0,
+      "graphics_footprint": 1327398912,
+      "graphics_nofootprint": 0
+    }
+  },
+  {
+    "backend": "cpu",
+    "size": 512,
+    "workers": 16,
+    "times": [
+      1.8705952493473887,
+      1.9006557911634445
+    ],
+    "samples": 2440,
+    "physical_footprint_peak_gib": 3.591,
+    "rss_peak_gib": 3.608,
+    "metal_allocated_peak_gib": 0.0,
+    "raw_peaks": {
+      "rss_current": 3874144256,
+      "rss_lifetime_peak": 3874160640,
+      "physical_footprint_current": 3855519104,
+      "physical_footprint_lifetime_peak": 3855535488,
+      "metal_allocated": 0,
+      "compressed": 0,
+      "graphics_footprint": 0,
+      "graphics_nofootprint": 0
+    }
+  },
+  {
+    "backend": "gpu",
+    "size": 512,
+    "workers": 16,
+    "times": [
+      2.0029298746958375,
+      1.354325749911368
+    ],
+    "samples": 2220,
+    "physical_footprint_peak_gib": 13.79,
+    "rss_peak_gib": 5.606,
+    "metal_allocated_peak_gib": 10.854,
+    "raw_peaks": {
+      "rss_current": 6019301376,
+      "rss_lifetime_peak": 6019317760,
+      "physical_footprint_current": 14807356552,
+      "physical_footprint_lifetime_peak": 14807372936,
+      "metal_allocated": 11653873664,
+      "compressed": 0,
+      "graphics_footprint": 8869478400,
+      "graphics_nofootprint": 573440
+    }
+  }
+]

@@ -16,7 +16,7 @@ from native_fields import normalize
 from native_core import Model, decompose, LEVELS
 from std.ffi import external_call
 from std.memory import unsafe_stack_allocation, Pointer
-from gpu_fft import D2, C4, dd_add, dd_mul, load_complex, fft_axis
+from gpu_fft import D2, C4, dd_add, dd_mul, load_complex, fft_axis, enqueue_fft_2d
 
 comptime F32Ptr = Pointer[Float32, MutUntrackedOrigin]
 
@@ -71,6 +71,222 @@ def normalize_cascades[SIZE: Int = 192](source: MutPointer[Float32, MutAnyOrigin
         output[2 * i + 1] = normalized[1]
 
 
+def cascade_stats_paired[SIZE: Int = 192](source: MutPointer[Float32, MutAnyOrigin], stats: MutPointer[Float32, MutAnyOrigin]):
+    """Compute (mean, inv_dev) per (member, level) directly from paired cascades without writing normalized."""
+    comptime PIXELS = SIZE * SIZE
+    comptime INV = Float64(1) / Float64(PIXELS)
+    comptime INVERSE = D2(Float32(INV), Float32(INV - Float64(Float32(INV))))
+    var field = block_idx.x
+    var member = field // LEVELS
+    var level = field % LEVELS
+    var pair = level // 2
+    var comp = (level & 1) * 2
+    var src_base = (member * (LEVELS // 2) + pair) * PIXELS
+    var thread = thread_idx.x
+    var sum = D2(0)
+    var squares = D2(0)
+    for pixel in range(thread, PIXELS, 256):
+        var value = source.unsafe_load[width=2](4 * (src_base + pixel) + comp)
+        sum = dd_add(sum, value)
+        squares = dd_add(squares, dd_mul(value, value))
+    var shared = unsafe_stack_allocation[256, C4, address_space=.SHARED]()
+    shared[thread] = C4(sum[0], sum[1], squares[0], squares[1])
+    barrier()
+    comptime for stage in range(8):
+        comptime offset = 128 >> stage
+        if thread < offset:
+            var a = shared[thread]
+            var b = shared[thread + offset]
+            var s = dd_add(D2(a[0], a[1]), D2(b[0], b[1]))
+            var sq = dd_add(D2(a[2], a[3]), D2(b[2], b[3]))
+            shared[thread] = C4(s[0], s[1], sq[0], sq[1])
+        barrier()
+    if thread == 0:
+        var totals = shared[0]
+        var mean = dd_mul(D2(totals[0], totals[1]), INVERSE)
+        var variance = dd_add(dd_mul(D2(totals[2], totals[3]), INVERSE), -dd_mul(mean, mean))
+        var root = sqrt(variance[0])
+        var residual = dd_add(variance, -dd_mul(D2(root, 0), D2(root, 0)))
+        var deviation = dd_add(D2(root, 0), D2((residual[0] + residual[1]) / (2 * root), 0))
+        var inv_dev = dd_div(D2(1, 0), deviation)
+        stats[4 * field] = mean[0]
+        stats[4 * field + 1] = mean[1]
+        stats[4 * field + 2] = inv_dev[0]
+        stats[4 * field + 3] = inv_dev[1]
+
+
+def normalize_cascades_paired[SIZE: Int = 192](source: MutPointer[Float32, MutAnyOrigin], output: MutPointer[Float32, MutAnyOrigin]):
+    comptime PIXELS = SIZE * SIZE
+    comptime INV = Float64(1) / Float64(PIXELS)
+    comptime INVERSE = D2(Float32(INV), Float32(INV - Float64(Float32(INV))))
+    var field = block_idx.x
+    var member = field // LEVELS
+    var level = field % LEVELS
+    var pair = level // 2
+    var comp = (level & 1) * 2
+    var src_base = (member * (LEVELS // 2) + pair) * PIXELS
+    var thread = thread_idx.x
+    var sum = D2(0)
+    var squares = D2(0)
+    for pixel in range(thread, PIXELS, 256):
+        var value = source.unsafe_load[width=2](4 * (src_base + pixel) + comp)
+        sum = dd_add(sum, value)
+        squares = dd_add(squares, dd_mul(value, value))
+    var shared = unsafe_stack_allocation[256, C4, address_space=.SHARED]()
+    shared[thread] = C4(sum[0], sum[1], squares[0], squares[1])
+    barrier()
+    comptime for stage in range(8):
+        comptime offset = 128 >> stage
+        if thread < offset:
+            var a = shared[thread]
+            var b = shared[thread + offset]
+            var s = dd_add(D2(a[0], a[1]), D2(b[0], b[1]))
+            var sq = dd_add(D2(a[2], a[3]), D2(b[2], b[3]))
+            shared[thread] = C4(s[0], s[1], sq[0], sq[1])
+        barrier()
+    var totals = shared[0]
+    var mean = dd_mul(D2(totals[0], totals[1]), INVERSE)
+    var variance = dd_add(dd_mul(D2(totals[2], totals[3]), INVERSE), -dd_mul(mean, mean))
+    var root = sqrt(variance[0])
+    var residual = dd_add(variance, -dd_mul(D2(root, 0), D2(root, 0)))
+    var deviation = dd_add(D2(root, 0), D2((residual[0] + residual[1]) / (2 * root), 0))
+    var inv_dev = dd_div(D2(1, 0), deviation)
+    for pixel in range(thread, PIXELS, 256):
+        var i = field * PIXELS + pixel
+        var value = source.unsafe_load[width=2](4 * (src_base + pixel) + comp)
+        var normalized = dd_mul(dd_add(value, -mean), inv_dev)
+        output[2 * i] = normalized[0]
+        output[2 * i + 1] = normalized[1]
+
+
+def apply_filters_paired_members_3x[SIZE: Int = 192](
+    spectrum: MutPointer[Float32, MutAnyOrigin],
+    filters: MutPointer[Float32, MutAnyOrigin],
+    output: MutPointer[Float32, MutAnyOrigin], total_pixels: Int32,
+):
+    """Unpack Hermitian spectra of paired real members (2p, 2p+1) ONCE and emit all 3 level pairs."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    comptime PAIRS = LEVELS // 2
+    var i = global_idx.x
+    if i >= Int(total_pixels):
+        return
+    var member = i // PIXELS
+    var pixel = i % PIXELS
+    var mp = member >> 1
+    var is_odd = (member & 1) != 0
+    var x = pixel % N
+    var y = pixel // N
+    var nx = (N - x) % N
+    var ny = (N - y) % N
+    var neg_pixel = ny * N + nx
+    var zp = load_complex(spectrum, mp * PIXELS + pixel)
+    var zn = load_complex(spectrum, mp * PIXELS + neg_pixel)
+    var a = D2(zp[0], zp[1])
+    var b = D2(zp[2], zp[3])
+    var c = D2(zn[0], zn[1])
+    var d = D2(zn[2], zn[3])
+    var sr: D2
+    var si: D2
+    if not is_odd:
+        var s0 = dd_add(a, c)
+        var s1 = dd_add(b, -d)
+        sr = D2(0.5 * s0[0], 0.5 * s0[1])
+        si = D2(0.5 * s1[0], 0.5 * s1[1])
+    else:
+        var s0 = dd_add(b, d)
+        var s1 = dd_add(c, -a)
+        sr = D2(0.5 * s0[0], 0.5 * s0[1])
+        si = D2(0.5 * s1[0], 0.5 * s1[1])
+    var out_base = member * PAIRS * PIXELS + pixel
+    comptime for pair in range(PAIRS):
+        var wa = filters.unsafe_load[width=2](2 * ((2 * pair) * PIXELS + pixel))
+        var wb = filters.unsafe_load[width=2](2 * ((2 * pair + 1) * PIXELS + pixel))
+        var r = dd_add(dd_mul(wa, sr), -dd_mul(wb, si))
+        var im = dd_add(dd_mul(wa, si), dd_mul(wb, sr))
+        var idx = 4 * (out_base + pair * PIXELS)
+        output[idx] = r[0]
+        output[idx + 1] = r[1]
+        output[idx + 2] = im[0]
+        output[idx + 3] = im[1]
+
+
+def apply_filters_paired_members[SIZE: Int = 192](
+    spectrum: MutPointer[Float32, MutAnyOrigin],
+    filters: MutPointer[Float32, MutAnyOrigin],
+    output: MutPointer[Float32, MutAnyOrigin], total_pairs: Int32,
+):
+    """Unpack Hermitian spectra of paired real members (2p, 2p+1) and apply paired level filters."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    comptime PAIRS = LEVELS // 2
+    var i = global_idx.x
+    if i >= Int(total_pairs):
+        return
+    var member = i // (PAIRS * PIXELS)
+    var pair = (i // PIXELS) % PAIRS
+    var pixel = i % PIXELS
+    var mp = member >> 1
+    var is_odd = (member & 1) != 0
+    var x = pixel % N
+    var y = pixel // N
+    var nx = (N - x) % N
+    var ny = (N - y) % N
+    var neg_pixel = ny * N + nx
+    var zp = load_complex(spectrum, mp * PIXELS + pixel)
+    var zn = load_complex(spectrum, mp * PIXELS + neg_pixel)
+    var a = D2(zp[0], zp[1])
+    var b = D2(zp[2], zp[3])
+    var c = D2(zn[0], zn[1])
+    var d = D2(zn[2], zn[3])
+    var sr: D2
+    var si: D2
+    if not is_odd:
+        var s0 = dd_add(a, c)
+        var s1 = dd_add(b, -d)
+        sr = D2(0.5 * s0[0], 0.5 * s0[1])
+        si = D2(0.5 * s1[0], 0.5 * s1[1])
+    else:
+        var s0 = dd_add(b, d)
+        var s1 = dd_add(c, -a)
+        sr = D2(0.5 * s0[0], 0.5 * s0[1])
+        si = D2(0.5 * s1[0], 0.5 * s1[1])
+    var wa = filters.unsafe_load[width=2](2 * ((2 * pair) * PIXELS + pixel))
+    var wb = filters.unsafe_load[width=2](2 * ((2 * pair + 1) * PIXELS + pixel))
+    var r = dd_add(dd_mul(wa, sr), -dd_mul(wb, si))
+    var im = dd_add(dd_mul(wa, si), dd_mul(wb, sr))
+    output[4 * i] = r[0]
+    output[4 * i + 1] = r[1]
+    output[4 * i + 2] = im[0]
+    output[4 * i + 3] = im[1]
+
+
+def apply_filters_paired[SIZE: Int = 192](
+    spectrum: MutPointer[Float32, MutAnyOrigin],
+    filters: MutPointer[Float32, MutAnyOrigin],
+    output: MutPointer[Float32, MutAnyOrigin], total_pairs: Int32,
+):
+    comptime PIXELS = SIZE * SIZE
+    comptime PAIRS = LEVELS // 2
+    var i = global_idx.x
+    if i >= Int(total_pairs):
+        return
+    var member = i // (PAIRS * PIXELS)
+    var pair = (i // PIXELS) % PAIRS
+    var pixel = i % PIXELS
+    var value = load_complex(spectrum, member * PIXELS + pixel)
+    var sr = D2(value[0], value[1])
+    var si = D2(value[2], value[3])
+    var wa = filters.unsafe_load[width=2](2 * ((2 * pair) * PIXELS + pixel))
+    var wb = filters.unsafe_load[width=2](2 * ((2 * pair + 1) * PIXELS + pixel))
+    var r = dd_add(dd_mul(wa, sr), -dd_mul(wb, si))
+    var im = dd_add(dd_mul(wa, si), dd_mul(wb, sr))
+    output[4 * i] = r[0]
+    output[4 * i + 1] = r[1]
+    output[4 * i + 2] = im[0]
+    output[4 * i + 3] = im[1]
+
+
 def apply_filters[SIZE: Int = 192](
     spectrum: MutPointer[Float32, MutAnyOrigin],
     filters: MutPointer[Float32, MutAnyOrigin],
@@ -110,32 +326,39 @@ struct GpuNoise[SIZE: Int = 192](Movable):
     var inverse_twiddles: DeviceBuffer[DType.float32]
     var host_input: HostBuffer[DType.float32]
     var host_output: F32Ptr
+    var host_mapped: Bool
     var members: Int
     var workers: Int
 
-    def __init__(out self, noise_filter: F64Ptr, weights: F64Ptr, members: Int, workers: Int, initialize_filters: Bool = True) raises:
+    def __init__(out self, noise_filter: F64Ptr, weights: F64Ptr, members: Int, workers: Int, initialize_filters: Bool = True, host_mapped: Bool = True) raises:
+        comptime PAIRS = LEVELS // 2
         self.members = members
         self.workers = workers
+        self.host_mapped = host_mapped
         self.context = DeviceContext()
         self.input = self.context.enqueue_create_buffer[DType.float32](4 * members * Self.PIXELS)
         self.noise_row = self.context.enqueue_create_buffer[DType.float32](4 * members * Self.PIXELS)
         self.spectrum = self.context.enqueue_create_buffer[DType.float32](4 * members * Self.PIXELS)
-        self.frequency = self.context.enqueue_create_buffer[DType.float32](4 * members * LEVELS * Self.PIXELS)
-        self.cascade_row = self.context.enqueue_create_buffer[DType.float32](4 * members * LEVELS * Self.PIXELS)
-        self.cascades = self.context.enqueue_create_buffer[DType.float32](4 * members * LEVELS * Self.PIXELS)
+        self.frequency = self.context.enqueue_create_buffer[DType.float32](4 * members * PAIRS * Self.PIXELS)
+        self.cascade_row = self.context.enqueue_create_buffer[DType.float32](4 * members * PAIRS * Self.PIXELS)
+        self.cascades = self.context.enqueue_create_buffer[DType.float32](4 * members * PAIRS * Self.PIXELS)
         self.filters = self.context.enqueue_create_buffer[DType.float32](2 * LEVELS * Self.PIXELS)
         self.forward_twiddles = self.context.enqueue_create_buffer[DType.float32](4 * Self.N)
         self.inverse_twiddles = self.context.enqueue_create_buffer[DType.float32](4 * Self.N)
-        self.host_input = self.context.enqueue_create_host_buffer[DType.float32](4 * members * Self.PIXELS)
+        self.host_input = self.context.enqueue_create_host_buffer[DType.float32](4 * members * Self.PIXELS if host_mapped else 4)
         var cached = F32Ptr.unsafe_dangling()
-        var bytes = 2 * members * LEVELS * Self.PIXELS * 4
-        var status = external_call["posix_memalign", Int32](Pointer(to=cached), Int(16384), bytes)
-        if status != 0:
-            raise Error("cached GPU readback allocation failed")
-        self.host_output = cached
-        self.normalized = self.context.wrap_host_memory[DType.float32](cached, 2 * members * LEVELS * Self.PIXELS)
-        var host_filter = self.context.enqueue_create_host_buffer[DType.float32](2 * LEVELS * Self.PIXELS)
+        if host_mapped:
+            var bytes = 2 * members * LEVELS * Self.PIXELS * 4
+            var status = external_call["posix_memalign", Int32](Pointer(to=cached), Int(16384), bytes)
+            if status != 0:
+                raise Error("cached GPU readback allocation failed")
+            self.host_output = cached
+            self.normalized = self.context.wrap_host_memory[DType.float32](cached, 2 * members * LEVELS * Self.PIXELS)
+        else:
+            self.host_output = cached
+            self.normalized = self.context.enqueue_create_buffer[DType.float32](4)
         if initialize_filters:
+            var host_filter = self.context.enqueue_create_host_buffer[DType.float32](2 * LEVELS * Self.PIXELS)
             for level in range(LEVELS):
                 for y in range(Self.N):
                     for x in range(Self.N):
@@ -150,7 +373,7 @@ struct GpuNoise[SIZE: Int = 192](Movable):
                         var index = 2 * (level * Self.PIXELS + y * Self.N + x)
                         host_filter[index] = high
                         host_filter[index + 1] = Float32(value - Float64(high))
-        self.filters.enqueue_copy_from(host_filter)
+            self.filters.enqueue_copy_from(host_filter)
         var forward = self.context.enqueue_create_host_buffer[DType.float32](4 * Self.N)
         var inverse = self.context.enqueue_create_host_buffer[DType.float32](4 * Self.N)
         for i in range(Self.N):
@@ -175,7 +398,8 @@ struct GpuNoise[SIZE: Int = 192](Movable):
         try:
             release_buffer(self.normalized^)
             self.context.synchronize()
-            external_call["free", NoneType](self.host_output)
+            if self.host_mapped:
+                external_call["free", NoneType](self.host_output)
         except error:
             print("GPU buffer cleanup:", error)
 
@@ -196,11 +420,12 @@ struct GpuNoise[SIZE: Int = 192](Movable):
         var packed = perf_counter_ns()
         self.context.enqueue_function[fft_axis[Self.SIZE]](self.input, self.noise_row, self.forward_twiddles, grid_dim=self.members * Self.N, block_dim=Self.N)
         self.context.enqueue_function[fft_axis[Self.SIZE]](self.noise_row, self.spectrum, self.forward_twiddles, grid_dim=self.members * Self.N, block_dim=Self.N)
-        var total = self.members * LEVELS * Self.PIXELS
-        self.context.enqueue_function[apply_filters[Self.SIZE]](self.spectrum, self.filters, self.frequency, Int32(total), grid_dim=(total + 255) // 256, block_dim=256)
-        self.context.enqueue_function[fft_axis[Self.SIZE]](self.frequency, self.cascade_row, self.inverse_twiddles, grid_dim=self.members * LEVELS * Self.N, block_dim=Self.N)
-        self.context.enqueue_function[fft_axis[Self.SIZE]](self.cascade_row, self.cascades, self.inverse_twiddles, grid_dim=self.members * LEVELS * Self.N, block_dim=Self.N)
-        self.context.enqueue_function[normalize_cascades[Self.SIZE]](self.cascades, self.normalized, grid_dim=self.members * LEVELS, block_dim=256)
+        comptime PAIRS = LEVELS // 2
+        var total_pairs = self.members * PAIRS * Self.PIXELS
+        self.context.enqueue_function[apply_filters_paired[Self.SIZE]](self.spectrum, self.filters, self.frequency, Int32(total_pairs), grid_dim=(total_pairs + 255) // 256, block_dim=256)
+        self.context.enqueue_function[fft_axis[Self.SIZE]](self.frequency, self.cascade_row, self.inverse_twiddles, grid_dim=self.members * PAIRS * Self.N, block_dim=Self.N)
+        self.context.enqueue_function[fft_axis[Self.SIZE]](self.cascade_row, self.cascades, self.inverse_twiddles, grid_dim=self.members * PAIRS * Self.N, block_dim=Self.N)
+        self.context.enqueue_function[normalize_cascades_paired[Self.SIZE]](self.cascades, self.normalized, grid_dim=self.members * LEVELS, block_dim=256)
         self.context.synchronize()
         var executed = perf_counter_ns()
         var results = self.host_output

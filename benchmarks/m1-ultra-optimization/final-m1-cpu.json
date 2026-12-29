@@ -1,0 +1,327 @@
+{
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "host": "koubou1.local",
+  "revision": "cf2dd2b46fb696f2bd2e5ad8fdf93c6aac93d40e",
+  "libraries": {
+    "baseline": {
+      "name": "baseline_cpu.dylib",
+      "sha256": "ea64bfad868a440d9f4673c0558cd34a651a477d05447dc05240ac5c286fa0c8",
+      "manifest": {
+        "library": "libmojosteps_cpu.dylib",
+        "sha256": "2665bf96adcc165b543fff1b169ef21b1ff2065de32e97365cc9434a8e326b3d",
+        "source_sha256": {
+          "src/fft_bridge.cpp": "c0e43c0a2a948df8d82be26fb4696f88567f37c244b42df9815df50000aef237",
+          "src/mojo/gpu_core.mojo": "793d564c8e9eeca8611d426715b4892ec89bf3d152e77e2819276fa7d3b05c2d",
+          "src/mojo/gpu_fft.mojo": "b1bcc74f29dec92d03f8498dc0ddfb9f44b2d38300472ee50f4d71125829c95e",
+          "src/mojo/gpu_fields.mojo": "59a97207d5e5cd09aee1e63bc05e072f17f43d29eb3985aadb837df6159fef9f",
+          "src/mojo/gpu_model.mojo": "e341b0d4299194052572800b08b225eecfcf28e2adc045773a78ef6e8d488d28",
+          "src/mojo/gpu_noise.mojo": "b181b0ed96d62d2fc33ac6c602921aabe880dab0c13c0f0c773f7f526df6f30e",
+          "src/mojo/gpu_profile.mojo": "02d0a0453d39115a0b34c3f34a04e2438a00200c17caf85e96a86040934f3dbd",
+          "src/mojo/gpu_resident.mojo": "275010e331960e2963968145fb4dc755d015974770387c0a22223d9438c114c8",
+          "src/mojo/gpu_rng.mojo": "2e859375720f6d2cafdeec4e462b2686df63150043534ac0afa0ffb32f41b6c4",
+          "src/mojo/native_config.mojo": "73057105248a6058638995e59fe83e7952627fcec9d1bed9e53412e9efcdc082",
+          "src/mojo/native_core.mojo": "77f70216b1754dca5ca3c30229835c6cfca091b01ea5a8a863979c2afce3ff95",
+          "src/mojo/native_fft.mojo": "ed56e8879173a22d7fb8f086e6e653deb4ef8b38a7f28d5f733d1822f547bb30",
+          "src/mojo/native_fields.mojo": "50064254aa8abf1a995fbbb0eef3a7269597ad5420a68053766fdcd56a2cec8f",
+          "src/mojo/native_rng.mojo": "8f25d84b261004ebaee807f1fee002856758e7f10615c4dc490a26013027c684",
+          "src/mojo/probe_native.mojo": "45a6bac238d4c87294a34cb7e6ec2b4f958defd547d53405440fef1a7db1420f",
+          "third_party/pocketfft/LICENSE.md": "a85ca13fdf90160b64a0698215868c13b74d835ad0a4e2ba44713b8c5058a056",
+          "third_party/pocketfft/UPSTREAM.json": "3b8f7cec6525332143ecc7a166647cd2c27e6df6b1ee6f09555d2abb33189650",
+          "third_party/pocketfft/pocketfft_hdronly.h": "518a95c552aeaee352aa30122137cd9e135d23c91e2863d9272aaa758744c86d"
+        },
+        "abi": 2,
+        "supported_sizes": [
+          64,
+          128,
+          192,
+          256,
+          512
+        ],
+        "fft": "PocketFFT (vendored BSD-3-Clause)",
+        "command": [
+          ".build/toolchain/bin/mojo",
+          "build",
+          "--emit",
+          "shared-lib",
+          "--fp-mode",
+          "contract=off",
+          "-Xlinker",
+          ".build/fft_bridge.o",
+          "-Xlinker",
+          "-lc++",
+          "src/mojo/native_core.mojo",
+          "-o",
+          ".build/libmojosteps_cpu.dylib"
+        ],
+        "mojo_version": "Mojo 1.2.0 (2016d0cd)"
+      }
+    },
+    "candidate": {
+      "name": "libmojosteps_cpu.dylib",
+      "sha256": "b62d3b2d280157e279a88302c1243b92385109cc0fee562aa07522ba432d7f13",
+      "manifest": {
+        "library": "libmojosteps_cpu.dylib",
+        "sha256": "b62d3b2d280157e279a88302c1243b92385109cc0fee562aa07522ba432d7f13",
+        "source_sha256": {
+          "src/fft_bridge.cpp": "0819751e57573f91d4853ff14c1f0015524c37aa8febbd7d805d279bf2f45844",
+          "src/mojo/gpu_core.mojo": "793d564c8e9eeca8611d426715b4892ec89bf3d152e77e2819276fa7d3b05c2d",
+          "src/mojo/gpu_fft.mojo": "8585418288b5aa5543c601a2b3d1f58a96e8160be7141a4ab5775eb456a4df31",
+          "src/mojo/gpu_fields.mojo": "70827f4fd8a48eedbd69da57e4a0e8813dfb8a300bcbecc4e61da2feead4c53e",
+          "src/mojo/gpu_model.mojo": "aaa9af5d12d67357294b1305bdc03c6db35fc119a685abb4a508801053736e07",
+          "src/mojo/gpu_noise.mojo": "f13d011be6be9be9a63443e6079b5fa873dc4f5df831a03013fbf8d1f12a0b54",
+          "src/mojo/gpu_profile.mojo": "02d0a0453d39115a0b34c3f34a04e2438a00200c17caf85e96a86040934f3dbd",
+          "src/mojo/gpu_resident.mojo": "f521abb5a371d4026641ca703ba7cc6aa07bf41193ae66328bad8ad9e82ab89d",
+          "src/mojo/gpu_rng.mojo": "05ad9d5c1279e15e675124de708ecf856feaa379b4e581b00ae3295c29e44efa",
+          "src/mojo/native_config.mojo": "73057105248a6058638995e59fe83e7952627fcec9d1bed9e53412e9efcdc082",
+          "src/mojo/native_core.mojo": "0003bf54a7dad511e04b9a3b14ce35dc4a2d48f847a3fd66c3670b46b40d442e",
+          "src/mojo/native_fft.mojo": "cfbb53e028eeba215afbef9c0de4ba64791ab8d16139948c21c872454c00348c",
+          "src/mojo/native_fields.mojo": "b15bea3694cd35f812849c15338b97a677e690c51cd62c79ee03af227589e9b2",
+          "src/mojo/native_rng.mojo": "179c03fcde86608af2b73b91efe3b53d7c1c37eb11c197b99d840a1afe8e0a6a",
+          "src/mojo/probe_native.mojo": "45a6bac238d4c87294a34cb7e6ec2b4f958defd547d53405440fef1a7db1420f",
+          "third_party/pocketfft/LICENSE.md": "a85ca13fdf90160b64a0698215868c13b74d835ad0a4e2ba44713b8c5058a056",
+          "third_party/pocketfft/UPSTREAM.json": "3b8f7cec6525332143ecc7a166647cd2c27e6df6b1ee6f09555d2abb33189650",
+          "third_party/pocketfft/pocketfft_hdronly.h": "518a95c552aeaee352aa30122137cd9e135d23c91e2863d9272aaa758744c86d"
+        },
+        "abi": 2,
+        "supported_sizes": [
+          64,
+          128,
+          192,
+          256,
+          512
+        ],
+        "fft": "PocketFFT (vendored BSD-3-Clause)",
+        "command": [
+          ".build/toolchain/bin/mojo",
+          "build",
+          "--emit",
+          "shared-lib",
+          "--fp-mode",
+          "contract=off",
+          "-Xlinker",
+          ".build/fft_bridge.o",
+          "-Xlinker",
+          "-lc++",
+          "src/mojo/native_core.mojo",
+          "-o",
+          ".build/libmojosteps_cpu.dylib"
+        ],
+        "mojo_version": "Mojo 1.2.0 (2016d0cd)"
+      }
+    }
+  },
+  "cases": [
+    {
+      "size": 192,
+      "members": 96,
+      "leads": 14,
+      "workers": 16,
+      "cold_seconds": {
+        "baseline": 0.6916084997355938,
+        "candidate": 0.2459940006956458
+      },
+      "seconds": {
+        "baseline": [
+          0.6774574583396316,
+          0.6714879171922803,
+          0.6546456655487418,
+          0.6601852085441351,
+          0.6405725833028555,
+          0.6316222921013832
+        ],
+        "candidate": [
+          0.22453670855611563,
+          0.23210025019943714,
+          0.21848312485963106,
+          0.2251105410978198,
+          0.21215983387082815,
+          0.21132937539368868
+        ]
+      },
+      "comparison": {
+        "shape": [
+          96,
+          14,
+          192,
+          192
+        ],
+        "finite_masks_identical": true,
+        "max_absolute_error_dbz": 1.1759482276829658e-12,
+        "mean_absolute_error_dbz": 8.033029696963683e-16,
+        "float32_arrays_identical": true,
+        "threshold_state_differences": {
+          "10.0": 0,
+          "15.0": 0,
+          "20.0": 0
+        },
+        "accepted": true
+      },
+      "output_sha256": {
+        "baseline": "63f251466fe5d6b8652d70c98ec02391dea9aca823fbb85b30fff1f08dda6c81",
+        "candidate": "352f4e6beb0be0467dcb2d6d11716ff2154c55ae31ed7ac1cfc4e62171d86d73"
+      },
+      "median_seconds": {
+        "baseline": 0.6574154370464385,
+        "candidate": 0.22150991670787334
+      },
+      "speedup": 2.9678826429853977
+    },
+    {
+      "size": 512,
+      "members": 96,
+      "leads": 14,
+      "workers": 16,
+      "cold_seconds": {
+        "baseline": 4.735320707783103,
+        "candidate": 1.8274109167978168
+      },
+      "seconds": {
+        "baseline": [
+          4.8121685003861785,
+          4.842936167493463,
+          4.718501792289317,
+          4.699440042488277,
+          4.82267883233726,
+          4.785585165955126
+        ],
+        "candidate": [
+          1.7690819166600704,
+          1.7828826252371073,
+          1.8283104998990893,
+          1.7758126249536872,
+          1.7330046249553561,
+          1.805302457883954
+        ]
+      },
+      "comparison": {
+        "shape": [
+          96,
+          14,
+          512,
+          512
+        ],
+        "finite_masks_identical": true,
+        "max_absolute_error_dbz": 2.3501200985265314e-12,
+        "mean_absolute_error_dbz": 5.024136553580882e-16,
+        "float32_arrays_identical": false,
+        "threshold_state_differences": {
+          "10.0": 0,
+          "15.0": 0,
+          "20.0": 0
+        },
+        "accepted": true
+      },
+      "output_sha256": {
+        "baseline": "6826914c2742bc1d20c2d5f7db3ffa9f17d0bcb1496cf8216aa77e25eea074a2",
+        "candidate": "a371c7874adeb8e86fd077ead4128121b5990fd59a0c8fa0cd983ad8eedd4b5f"
+      },
+      "median_seconds": {
+        "baseline": 4.798876833170652,
+        "candidate": 1.7793476250953972
+      },
+      "speedup": 2.696986673929647
+    }
+  ],
+  "worker_scaling": [
+    {
+      "size": 192,
+      "workers": 1,
+      "samples": [
+        2.869282541796565,
+        2.8230281258001924,
+        2.8249016664922237
+      ],
+      "median_seconds": 2.8249016664922237
+    },
+    {
+      "size": 192,
+      "workers": 4,
+      "samples": [
+        0.750150665640831,
+        0.7511494997888803,
+        0.754284500144422
+      ],
+      "median_seconds": 0.7511494997888803
+    },
+    {
+      "size": 192,
+      "workers": 8,
+      "samples": [
+        0.3886240413412452,
+        0.39453729055821896,
+        0.39460358303040266
+      ],
+      "median_seconds": 0.39453729055821896
+    },
+    {
+      "size": 192,
+      "workers": 12,
+      "samples": [
+        0.27149191591888666,
+        0.27126025035977364,
+        0.2698197076097131
+      ],
+      "median_seconds": 0.27126025035977364
+    },
+    {
+      "size": 192,
+      "workers": 16,
+      "samples": [
+        0.2092963745817542,
+        0.23154175002127886,
+        0.22083699982613325
+      ],
+      "median_seconds": 0.22083699982613325
+    },
+    {
+      "size": 192,
+      "workers": 20,
+      "samples": [
+        0.21193712577223778,
+        0.21020941622555256,
+        0.2188898753374815
+      ],
+      "median_seconds": 0.21193712577223778
+    },
+    {
+      "size": 512,
+      "workers": 8,
+      "samples": [
+        3.150861999951303,
+        3.1461677914485335,
+        3.1568265836685896
+      ],
+      "median_seconds": 3.150861999951303
+    },
+    {
+      "size": 512,
+      "workers": 12,
+      "samples": [
+        2.1758300410583615,
+        2.1756047504022717,
+        2.174258957616985
+      ],
+      "median_seconds": 2.1756047504022717
+    },
+    {
+      "size": 512,
+      "workers": 16,
+      "samples": [
+        1.8110306654125452,
+        1.748448041267693,
+        1.7324554165825248
+      ],
+      "median_seconds": 1.748448041267693
+    },
+    {
+      "size": 512,
+      "workers": 20,
+      "samples": [
+        1.7432534154504538,
+        1.8446854576468468,
+        1.7248432077467442
+      ],
+      "median_seconds": 1.7432534154504538
+    }
+  ]
+}

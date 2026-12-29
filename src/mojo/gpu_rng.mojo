@@ -63,9 +63,11 @@ def uniform(a: UInt32, b: UInt32) -> D2:
     return dd_mul(dd_add(dd_mul(int_pair(a >> 5), D2(67108864, 0)), int_pair(b >> 6)), D2(1.1102230246251565e-16, 0))
 
 
-def generate_normals[SIZE: Int = 192](states: MutPointer[UInt32, MutAnyOrigin], positions: MutPointer[Int32, MutAnyOrigin], output: MutPointer[Float32, MutAnyOrigin]):
+def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[UInt32, MutAnyOrigin], positions: MutPointer[Int32, MutAnyOrigin], output: MutPointer[Float32, MutAnyOrigin]):
     comptime PIXELS = SIZE * SIZE
     var m = block_idx.x
+    var pair_m = m >> 1
+    var comp = (m & 1) * 2
     var t = thread_idx.x
     var old = unsafe_stack_allocation[624, UInt32, address_space=.SHARED]()
     var next = unsafe_stack_allocation[624, UInt32, address_space=.SHARED]()
@@ -131,15 +133,22 @@ def generate_normals[SIZE: Int = 192](states: MutPointer[UInt32, MutAnyOrigin], 
             var scale = dd_sqrt(dd_div(dd_mul(D2(-2, 0), dd_log(radius)), radius))
             var first = dd_mul(scale, y)
             var second = dd_mul(scale, x)
-            var i = m * PIXELS + 2 * (produced + rank)
-            output[4 * i] = first[0]
-            output[4 * i + 1] = first[1]
-            output[4 * i + 2] = 0
-            output[4 * i + 3] = 0
-            output[4 * i + 4] = second[0]
-            output[4 * i + 5] = second[1]
-            output[4 * i + 6] = 0
-            output[4 * i + 7] = 0
+            comptime if PAIRED:
+                var i = pair_m * PIXELS + 2 * (produced + rank)
+                output[4 * i + comp] = first[0]
+                output[4 * i + comp + 1] = first[1]
+                output[4 * i + 4 + comp] = second[0]
+                output[4 * i + 4 + comp + 1] = second[1]
+            else:
+                var i = m * PIXELS + 2 * (produced + rank)
+                output[4 * i] = first[0]
+                output[4 * i + 1] = first[1]
+                output[4 * i + 2] = 0
+                output[4 * i + 3] = 0
+                output[4 * i + 4] = second[0]
+                output[4 * i + 5] = second[1]
+                output[4 * i + 6] = 0
+                output[4 * i + 7] = 0
             if produced + rank + 1 == PIXELS // 2:
                 used[0] = Int32((t + 1) * 4)
         barrier()

@@ -4,8 +4,9 @@
 """Paired-float GPU member evolution, sorting, masks and interpolation."""
 from native_config import RuntimeOptions, merge_passes
 from native_config import PRECIP_THR, MASK_RADIUS, VELOCITY_SCALE
+from std.atomic import Atomic
 from std.math import floor, nan
-from std.memory import unsafe_stack_allocation
+from std.memory import unsafe_stack_allocation, bitcast
 from max.gpu import global_idx, block_idx, thread_idx
 from max.gpu.sync import barrier
 from native_fft import N, PIXELS
@@ -106,6 +107,126 @@ def initialize_members[SIZE: Int = 192](initial: FPtr, state: FPtr, field: FPtr,
         put(displacement, 2 * i + 1, D2(0))
 
 
+def evolve_paired[SIZE: Int = 192](
+    state: FPtr, cascades: FPtr, stats: FPtr, params: FPtr, field: FPtr, count: Int32,
+):
+    """Fused cascade normalization + AR(2) evolution + recomposition directly from paired cascades."""
+    comptime PIXELS = SIZE * SIZE
+    comptime PAIRS = LEVELS // 2
+    var i = global_idx.x
+    if i >= Int(count) * PIXELS:
+        return
+    var member = i // PIXELS
+    var pixel = i % PIXELS
+    var result = D2(0)
+    comptime for pair in range(PAIRS):
+        var c = cascades.unsafe_load[width=4](4 * ((member * PAIRS + pair) * PIXELS + pixel))
+        comptime for sub in range(2):
+            comptime level = 2 * pair + sub
+            var raw = D2(c[2 * sub], c[2 * sub + 1])
+            var st = stats.unsafe_load[width=4](4 * (member * LEVELS + level))
+            var innov = dd_mul(dd_add(raw, -D2(st[0], st[1])), D2(st[2], st[3]))
+            var old = (member * 2 * LEVELS + level) * PIXELS + pixel
+            var recent = old + LEVELS * PIXELS
+            var previous = get(state, recent)
+            var value = dd_mul(get(params, 12 + 3 * level), previous)
+            value = dd_add(value, dd_mul(get(params, 12 + 3 * level + 1), get(state, old)))
+            value = dd_add(value, dd_mul(get(params, 12 + 3 * level + 2), innov))
+            put(state, old, previous)
+            put(state, recent, value)
+            result = dd_add(result, dd_add(dd_mul(value, get(params, 6 + level)), get(params, level)))
+    put(field, i, result)
+
+
+@inline(.always)
+def sample_perturbed_vel[SIZE: Int](
+    params: FPtr, x0: D2, y0: D2, along_m: D2, across_m: D2,
+    mut out_vx: D2, mut out_vy: D2,
+):
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    comptime PARAM_DIR = 60 + 2 * PIXELS
+    comptime PARAM_VEL = 60 + 6 * PIXELS
+    var x = x0
+    var y = y0
+    if less(x, D2(0)):
+        x = D2(0)
+    if less(D2(Float32(N - 1), 0), x):
+        x = D2(Float32(N - 1), 0)
+    if less(y, D2(0)):
+        y = D2(0)
+    if less(D2(Float32(N - 1), 0), y):
+        y = D2(Float32(N - 1), 0)
+    var ix = dd_floor(x)
+    var iy = dd_floor(y)
+    var ix1 = min(ix + 1, N - 1)
+    var iy1 = min(iy + 1, N - 1)
+    var fx = dd_add(x, -D2(Float32(ix), 0))
+    var fy = dd_add(y, -D2(Float32(iy), 0))
+    var rx = dd_add(D2(1, 0), -fx)
+    var ry = dd_add(D2(1, 0), -fy)
+    var w00 = dd_mul(ry, rx)
+    var w01 = dd_mul(ry, fx)
+    var w10 = dd_mul(fy, rx)
+    var w11 = dd_mul(fy, fx)
+    var i00 = iy * N + ix
+    var i01 = iy * N + ix1
+    var i10 = iy1 * N + ix
+    var i11 = iy1 * N + ix1
+    var vp = params + PARAM_VEL
+    var dp = params + PARAM_DIR
+    var bvx = dd_add(dd_add(dd_mul(get(vp, i00), w00), dd_mul(get(vp, i01), w01)), dd_add(dd_mul(get(vp, i10), w10), dd_mul(get(vp, i11), w11)))
+    var bvy = dd_add(dd_add(dd_mul(get(vp, PIXELS + i00), w00), dd_mul(get(vp, PIXELS + i01), w01)), dd_add(dd_mul(get(vp, PIXELS + i10), w10), dd_mul(get(vp, PIXELS + i11), w11)))
+    var dx = dd_add(dd_add(dd_mul(get(dp, i00), w00), dd_mul(get(dp, i01), w01)), dd_add(dd_mul(get(dp, i10), w10), dd_mul(get(dp, i11), w11)))
+    var dy = dd_add(dd_add(dd_mul(get(dp, PIXELS + i00), w00), dd_mul(get(dp, PIXELS + i01), w01)), dd_add(dd_mul(get(dp, PIXELS + i10), w10), dd_mul(get(dp, PIXELS + i11), w11)))
+    out_vx = dd_add(bvx, dd_add(dd_mul(along_m, dx), -dd_mul(across_m, dy)))
+    out_vy = dd_add(bvy, dd_add(dd_mul(along_m, dy), dd_mul(across_m, dx)))
+
+
+def advection_fused[SIZE: Int = 192](
+    field: FPtr, params: FPtr, displacement: FPtr, output: FPtr,
+    along_h: Float32, along_l: Float32, across_h: Float32, across_l: Float32,
+    lead: Int32, leads: Int32, count: Int32,
+):
+    """Fused perturb + advection: samples L2-resident shared velocity & direction, eliminating perturbed buffer."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    comptime PARAM_DIR = 60 + 2 * PIXELS
+    comptime PARAM_VEL = 60 + 6 * PIXELS
+    comptime PARAM_EPS = 60 + 10 * PIXELS
+    var i = global_idx.x
+    if i >= Int(count) * PIXELS:
+        return
+    var m = i // PIXELS
+    var p = i % PIXELS
+    var base = m * 2 * PIXELS
+    var x = D2(Float32(p % N), 0)
+    var y = D2(Float32(p // N), 0)
+    var dx = get(displacement, base + p)
+    var dy = get(displacement, base + PIXELS + p)
+    var along_m = dd_mul(D2(along_h, along_l), get(params + PARAM_EPS, 2 * m))
+    var across_m = dd_mul(D2(across_h, across_l), get(params + PARAM_EPS, 2 * m + 1))
+    var vx = D2(0)
+    var vy = D2(0)
+    if lead == 0:
+        var dir_x = get(params + PARAM_DIR, p)
+        var dir_y = get(params + PARAM_DIR, PIXELS + p)
+        vx = dd_add(get(params + PARAM_VEL, p), dd_add(dd_mul(along_m, dir_x), -dd_mul(across_m, dir_y)))
+        vy = dd_add(get(params + PARAM_VEL, PIXELS + p), dd_add(dd_mul(along_m, dir_y), dd_mul(across_m, dir_x)))
+    else:
+        sample_perturbed_vel[SIZE](params, dd_add(x, dx), dd_add(y, dy), along_m, across_m, vx, vy)
+    var hx = dd_add(x, dd_add(dx, -dd_mul(vx, D2(0.5, 0))))
+    var hy = dd_add(y, dd_add(dy, -dd_mul(vy, D2(0.5, 0))))
+    var hvx = D2(0)
+    var hvy = D2(0)
+    sample_perturbed_vel[SIZE](params, hx, hy, along_m, across_m, hvx, hvy)
+    dx = dd_add(dx, -hvx)
+    dy = dd_add(dy, -hvy)
+    put(displacement, base + p, dx)
+    put(displacement, base + PIXELS + p, dy)
+    put(output, (m * Int(leads) + Int(lead)) * PIXELS + p, sample[SIZE](field, m * PIXELS, dd_add(x, dx), dd_add(y, dy), False))
+
+
 def evolve[SIZE: Int = 192](state: FPtr, innovation: FPtr, params: FPtr, field: FPtr, count: Int32):
     comptime PIXELS = SIZE * SIZE
     var i = global_idx.x
@@ -125,6 +246,26 @@ def evolve[SIZE: Int = 192](state: FPtr, innovation: FPtr, params: FPtr, field: 
         put(state, recent, value)
         result = dd_add(result, dd_add(dd_mul(value, get(params, 6 + level)), get(params, level)))
     put(field, i, result)
+
+
+def field_minimum_zero_dry[SIZE: Int = 192](field: FPtr, lows: FPtr, dry: IPtr):
+    comptime PIXELS = SIZE * SIZE
+    var member = block_idx.x
+    var t = thread_idx.x
+    var low = D2(3.4e38, 0)
+    for p in range(t, PIXELS, 256):
+        low = lesser(low, get(field, member * PIXELS + p))
+    var shared = unsafe_stack_allocation[256, D2, address_space=.SHARED]()
+    shared[t] = low
+    barrier()
+    comptime for stage in range(8):
+        comptime half = 128 >> stage
+        if t < half:
+            shared[t] = lesser(shared[t], shared[t + half])
+        barrier()
+    if t == 0:
+        put(lows, member, shared[0])
+        dry[member] = Int32(0)
 
 
 def field_minimum[SIZE: Int = 192](field: FPtr, lows: FPtr):
@@ -339,14 +480,16 @@ def mask_columns[SIZE: Int = 192](distance: IPtr, mask: FPtr, radius: Int32):
         var i = m * PIXELS + y * N + x
         dist = min(distance[i], dist + 1)
         distance[i] = dist
-    dist = 100000
-    var has_wet = False
+    dist = Int32(100000)
+    comptime INV11_F64 = Float64(1.0) / Float64(11.0)
+    comptime INV11 = D2(Float32(INV11_F64), Float32(INV11_F64 - Float64(Float32(INV11_F64))))
     for yy in range(N):
         var y = N - 1 - yy
         var i = m * PIXELS + y * N + x
         dist = min(distance[i], dist + 1)
         # Empty fields have no finite distance anywhere, including this column.
-        var value = dd_div(D2(Float32(max(0, min(11, Int(radius) + 11 - Int(dist)))), 0), D2(11, 0))
+        var clamped = max(0, min(11, Int(radius) + 11 - Int(dist)))
+        var value = D2(1, 0) if clamped == 11 else (D2(0, 0) if clamped == 0 else dd_mul(D2(Float32(clamped), 0), INV11))
         if dist >= 100000:
             value = D2(nan[DType.float32](), 0)
         put(mask, i, value)
@@ -450,3 +593,295 @@ def merge_sorted_tiles[SIZE: Int = 192](source: FPtr, source_i: IPtr, target: FP
         var offset = t + 256 * j
         put(target, base + offset, keys[offset])
         target_i[base + offset] = indices[offset]
+
+
+comptime U32Ptr = MutPointer[UInt32, MutAnyOrigin]
+
+
+@inline(.always)
+def f32_to_sortable_u32(v: Float32) -> UInt32:
+    var bits = bitcast[DType.uint32](v)
+    var mask = UInt32(0xffffffff) if (bits >> 31) != 0 else UInt32(0x80000000)
+    return bits ^ mask
+
+
+def radix_init[SIZE: Int = 192](field: FPtr, keys: U32Ptr, indices: IPtr, total: Int32):
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    if i >= Int(total):
+        return
+    keys[i] = f32_to_sortable_u32(field[2 * i])
+    indices[i] = Int32(i % PIXELS)
+
+
+def radix_hist[SIZE: Int = 192](keys_in: U32Ptr, tile_hist: U32Ptr, shift: UInt32):
+    var s = unsafe_stack_allocation[256, UInt32, address_space=.SHARED]()
+    var t = thread_idx.x
+    s[t] = 0
+    barrier()
+    var base = block_idx.x * 1024
+    comptime for j in range(4):
+        var k = keys_in[base + t + 256 * j]
+        var digit = Int((k >> shift) & UInt32(0xFF))
+        _ = Atomic.fetch_add(s + digit, UInt32(1))
+    barrier()
+    tile_hist[block_idx.x * 256 + t] = s[t]
+
+
+def radix_scan_tiles[SIZE: Int = 192](tile_hist: U32Ptr):
+    comptime TILES = (SIZE * SIZE) // 1024
+    var m = block_idx.x
+    var b = thread_idx.x
+    var base = m * TILES * 256
+    var sum = UInt32(0)
+    for tile in range(TILES):
+        var idx = base + tile * 256 + b
+        var c = tile_hist[idx]
+        tile_hist[idx] = sum
+        sum += c
+    var s = unsafe_stack_allocation[256, UInt32, address_space=.SHARED]()
+    s[b] = sum
+    barrier()
+    comptime for step in range(8):
+        comptime off = 1 << step
+        var v = s[b]
+        if b >= off:
+            v += s[b - off]
+        barrier()
+        s[b] = v
+        barrier()
+    var bucket_offset = s[b] - sum
+    for tile in range(TILES):
+        var idx = base + tile * 256 + b
+        tile_hist[idx] += bucket_offset
+
+
+def radix_scatter[SIZE: Int = 192](
+    keys_in: U32Ptr, idx_in: IPtr, keys_out: U32Ptr, idx_out: IPtr,
+    tile_hist: U32Ptr, shift: UInt32,
+):
+    comptime PIXELS = SIZE * SIZE
+    comptime TILES = PIXELS // 1024
+    var t = thread_idx.x
+    var tile_global = block_idx.x
+    var member = tile_global // TILES
+    var member_base = member * PIXELS
+    var tile_base = tile_global * 1024
+
+    var sk0 = unsafe_stack_allocation[1024, UInt32, address_space=.SHARED]()
+    var sk1 = unsafe_stack_allocation[1024, UInt32, address_space=.SHARED]()
+    var si0 = unsafe_stack_allocation[1024, Int32, address_space=.SHARED]()
+    var si1 = unsafe_stack_allocation[1024, Int32, address_space=.SHARED]()
+    var scount = unsafe_stack_allocation[4096, UInt16, address_space=.SHARED]()
+    var sblock = unsafe_stack_allocation[256, UInt16, address_space=.SHARED]()
+    var gbase = unsafe_stack_allocation[256, UInt32, address_space=.SHARED]()
+
+    comptime for j in range(4):
+        var off = t + 256 * j
+        sk0[off] = keys_in[tile_base + off]
+        si0[off] = idx_in[tile_base + off]
+    gbase[t] = tile_hist[tile_global * 256 + t]
+    barrier()
+
+    # Two 4-bit stable counting sorts in shared memory => 1024 elements sorted by 8-bit digit
+    comptime for sub in range(2):
+        var sub_shift = shift + UInt32(sub * 4)
+        var c = SIMD[DType.uint16, 16](0)
+        var k0: UInt32; var k1: UInt32; var k2: UInt32; var k3: UInt32
+        var i0: Int32; var i1: Int32; var i2: Int32; var i3: Int32
+        comptime if sub == 0:
+            k0 = sk0[4 * t + 0]; i0 = si0[4 * t + 0]
+            k1 = sk0[4 * t + 1]; i1 = si0[4 * t + 1]
+            k2 = sk0[4 * t + 2]; i2 = si0[4 * t + 2]
+            k3 = sk0[4 * t + 3]; i3 = si0[4 * t + 3]
+        else:
+            k0 = sk1[4 * t + 0]; i0 = si1[4 * t + 0]
+            k1 = sk1[4 * t + 1]; i1 = si1[4 * t + 1]
+            k2 = sk1[4 * t + 2]; i2 = si1[4 * t + 2]
+            k3 = sk1[4 * t + 3]; i3 = si1[4 * t + 3]
+        var d0 = Int((k0 >> sub_shift) & UInt32(15))
+        var d1 = Int((k1 >> sub_shift) & UInt32(15))
+        var d2 = Int((k2 >> sub_shift) & UInt32(15))
+        var d3 = Int((k3 >> sub_shift) & UInt32(15))
+        c[d0] += 1; c[d1] += 1; c[d2] += 1; c[d3] += 1
+        comptime for b in range(16):
+            scount[b * 256 + t] = c[b]
+        barrier()
+        var my_sum = UInt16(0)
+        comptime for j in range(16):
+            my_sum += scount[16 * t + j]
+        sblock[t] = my_sum
+        barrier()
+        comptime for step in range(8):
+            comptime off = 1 << step
+            var v = sblock[t]
+            if t >= off:
+                v += sblock[t - off]
+            barrier()
+            sblock[t] = v
+            barrier()
+        var run = sblock[t] - my_sum
+        comptime for j in range(16):
+            var v = scount[16 * t + j]
+            scount[16 * t + j] = run
+            run += v
+        barrier()
+        var p0 = Int(scount[d0 * 256 + t]); scount[d0 * 256 + t] = UInt16(p0 + 1)
+        var p1 = Int(scount[d1 * 256 + t]); scount[d1 * 256 + t] = UInt16(p1 + 1)
+        var p2 = Int(scount[d2 * 256 + t]); scount[d2 * 256 + t] = UInt16(p2 + 1)
+        var p3 = Int(scount[d3 * 256 + t]); scount[d3 * 256 + t] = UInt16(p3 + 1)
+        comptime if sub == 0:
+            sk1[p0] = k0; si1[p0] = i0
+            sk1[p1] = k1; si1[p1] = i1
+            sk1[p2] = k2; si1[p2] = i2
+            sk1[p3] = k3; si1[p3] = i3
+        else:
+            sk0[p0] = k0; si0[p0] = i0
+            sk0[p1] = k1; si0[p1] = i1
+            sk0[p2] = k2; si0[p2] = i2
+            sk0[p3] = k3; si0[p3] = i3
+        barrier()
+
+    # Find start index of each 8-bit digit in the sorted 1024-element tile (reuse sblock)
+    comptime for j in range(4):
+        var idx = t + 256 * j
+        var d = Int((sk0[idx] >> shift) & UInt32(0xFF))
+        if idx == 0 or d != Int((sk0[idx - 1] >> shift) & UInt32(0xFF)):
+            sblock[d] = UInt16(idx)
+    barrier()
+
+    # Coalesced global scatter
+    comptime for j in range(4):
+        var idx = t + 256 * j
+        var k = sk0[idx]
+        var ix = si0[idx]
+        var d = Int((k >> shift) & UInt32(0xFF))
+        var dst = member_base + Int(gbase[d]) + (idx - Int(sblock[d]))
+        keys_out[dst] = k
+        idx_out[dst] = ix
+
+
+def radix_fixup_ties[SIZE: Int = 192](
+    field: FPtr, keys: U32Ptr, indices: IPtr, lows: FPtr, total: Int32,
+):
+    """Exact (lo, idx) ordering for any rare wet pixels sharing identical float32 hi."""
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    if i >= Int(total):
+        return
+    var m = i // PIXELS
+    var r = i % PIXELS
+    var k = keys[i]
+    if k == f32_to_sortable_u32(lows[2 * m]):
+        return
+    if r > 0 and keys[i - 1] == k:
+        return
+    if r + 1 >= PIXELS or keys[i + 1] != k:
+        return
+    var base = m * PIXELS
+    var end = r + 2
+    while end < PIXELS and keys[base + end] == k:
+        end += 1
+    for a in range(r + 1, end):
+        var ix = indices[base + a]
+        var lo = field[2 * (base + Int(ix)) + 1]
+        var b = a - 1
+        while b >= r:
+            var bix = indices[base + b]
+            var blo = field[2 * (base + Int(bix)) + 1]
+            if blo > lo or (blo == lo and bix > ix):
+                indices[base + b + 1] = bix
+                b -= 1
+            else:
+                break
+        indices[base + b + 1] = ix
+
+
+def apply_mask_radix_init_dry[SIZE: Int = 192](
+    field: FPtr, mask: FPtr, lows: FPtr, dry: IPtr, keys: U32Ptr, indices: IPtr, count: Int32,
+):
+    """Fused apply_mask + count_dry + radix_init (PIXELS is a multiple of 256 so each block belongs to one member)."""
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    var t = thread_idx.x
+    var is_dry = Int32(0)
+    var m = i // PIXELS
+    if i < Int(count) * PIXELS:
+        var low = get(lows, m)
+        var value = dd_add(low, dd_mul(dd_add(get(field, i), -low), get(mask, i)))
+        if not less(low, value):
+            value = low
+            is_dry = Int32(1)
+        put(field, i, value)
+        keys[i] = f32_to_sortable_u32(value[0])
+        indices[i] = Int32(i % PIXELS)
+    var s = unsafe_stack_allocation[256, Int32, address_space=.SHARED]()
+    s[t] = is_dry
+    barrier()
+    comptime for stage in range(8):
+        comptime half = 128 >> stage
+        if t < half:
+            s[t] += s[t + half]
+        barrier()
+    if t == 0 and s[0] > 0:
+        _ = Atomic.fetch_add(dry + m, s[0])
+
+
+def apply_mask_radix_init[SIZE: Int = 192](
+    field: FPtr, mask: FPtr, lows: FPtr, keys: U32Ptr, indices: IPtr, count: Int32,
+):
+    """Fused apply_mask + radix_init: writes masked field and sortable UInt32 hi keys + indices."""
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    if i >= Int(count) * PIXELS:
+        return
+    var m = i // PIXELS
+    var low = get(lows, m)
+    var value = dd_add(low, dd_mul(dd_add(get(field, i), -low), get(mask, i)))
+    if not less(low, value):
+        value = low
+    put(field, i, value)
+    keys[i] = f32_to_sortable_u32(value[0])
+    indices[i] = Int32(i % PIXELS)
+
+
+def perturb_scaled[SIZE: Int = 192](
+    params: FPtr, velocity: FPtr,
+    along_h: Float32, along_l: Float32, across_h: Float32, across_l: Float32,
+    count: Int32,
+):
+    """Perturb velocity using pre-divided along/scale and across/scale (zero dd_div)."""
+    comptime PIXELS = SIZE * SIZE
+    comptime PARAM_DIRECTION = 60 + 2 * PIXELS
+    comptime PARAM_VELOCITY = 60 + 6 * PIXELS
+    comptime PARAM_EPS = 60 + 10 * PIXELS
+    var i = global_idx.x
+    if i >= Int(count) * PIXELS:
+        return
+    var m = i // PIXELS
+    var p = i % PIXELS
+    var vx = get(params + PARAM_DIRECTION, p)
+    var vy = get(params + PARAM_DIRECTION, PIXELS + p)
+    var along = dd_mul(D2(along_h, along_l), get(params + PARAM_EPS, 2 * m))
+    var across = dd_mul(D2(across_h, across_l), get(params + PARAM_EPS, 2 * m + 1))
+    put(velocity, (m * 2) * PIXELS + p, dd_add(get(params + PARAM_VELOCITY, p), dd_add(dd_mul(along, vx), -dd_mul(across, vy))))
+    put(velocity, (m * 2 + 1) * PIXELS + p, dd_add(get(params + PARAM_VELOCITY, PIXELS + p), dd_add(dd_mul(along, vy), dd_mul(across, vx))))
+
+
+def apply_cdf_radix[SIZE: Int = 192](
+    field: FPtr, indices: IPtr, lows: FPtr, params: FPtr, cutoffs: FPtr,
+    matched: FPtr, count: Int32,
+):
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    if i >= Int(count) * PIXELS:
+        return
+    var m = i // PIXELS
+    var rank = i % PIXELS
+    var target = params + 60
+    var low_t = get(target, 0)
+    var value = get(target, rank)
+    var px = Int(indices[i])
+    if less(value, get(cutoffs, m)) or equal(get(field, m * PIXELS + px), get(lows, m)):
+        value = low_t
+    put(matched, m * PIXELS + px, value)

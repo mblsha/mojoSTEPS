@@ -12,14 +12,14 @@ from std.math import pow, log, exp, sqrt, cos, isfinite
 from std.memory import unsafe_stack_allocation, bitcast
 from max.gpu import global_idx, block_idx, thread_idx
 from max.gpu.sync import barrier
-from max.gpu.host import DeviceBuffer
+from max.gpu.host import DeviceBuffer, DeviceContext
 from native_fft import N, PIXELS, F64Ptr
 from native_core import LEVELS
-from gpu_fft import D2, C4, dd_add, dd_mul, fft_axis, load_complex
+from gpu_fft import D2, C4, dd_add, dd_mul, fft_axis, enqueue_fft_2d, load_complex
 from gpu_noise import GpuNoise, dd_div
 from gpu_rng import dd_sqrt, dd_log
 from gpu_fields import (get, put, less, lesser, sample, field_minimum,
-    local_sort, merge_sort, PARAM_TARGET, PARAM_DIRECTION, PARAM_VELOCITY, FPtr)
+    local_sort, merge_sort, merge_sorted_tiles, PARAM_TARGET, PARAM_DIRECTION, PARAM_VELOCITY, FPtr)
 
 
 @inline(.always)
@@ -404,11 +404,17 @@ struct GpuModel[SIZE: Int = 192](Movable):
     var indices1: DeviceBuffer[DType.int32]
 
     def __init__(out self, mut gpu: GpuNoise[Self.SIZE], input: F64Ptr, velocity: F64Ptr, initial: DeviceBuffer[DType.float32], params: DeviceBuffer[DType.float32], v32: Int32) raises:
-        var host_source = List[Float32]()
+        var host_source = List[Float32](length=10 * Self.PIXELS, fill=0)
         for i in range(3 * Self.PIXELS):
-            append_pair(host_source, input[unsafe_offset=i])
+            var v = input[unsafe_offset=i]
+            var hi = Float32(v)
+            host_source[2 * i] = hi
+            host_source[2 * i + 1] = Float32(v - Float64(hi))
         for i in range(2 * Self.PIXELS):
-            append_pair(host_source, velocity[unsafe_offset=i])
+            var v = velocity[unsafe_offset=i]
+            var hi = Float32(v)
+            host_source[6 * Self.PIXELS + 2 * i] = hi
+            host_source[6 * Self.PIXELS + 2 * i + 1] = Float32(v - Float64(hi))
         var host_constants = List[Float32]()
         var q = pow(Float64(Self.N) / 2, 1.0 / LEVELS)
         for level in range(LEVELS):
@@ -437,36 +443,68 @@ struct GpuModel[SIZE: Int = 192](Movable):
         self.keys1 = gpu.context.enqueue_create_buffer[DType.float32](2 * Self.PIXELS)
         self.indices0 = gpu.context.enqueue_create_buffer[DType.int32](Self.PIXELS)
         self.indices1 = gpu.context.enqueue_create_buffer[DType.int32](Self.PIXELS)
-        gpu.context.enqueue_function[input_lows[Self.SIZE]](self.source, params, grid_dim=3, block_dim=256)
-        gpu.context.enqueue_function[align_history[Self.SIZE]](self.source, self.aligned, params, v32, grid_dim=3*Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[field_minimum[Self.SIZE]](self.aligned, self.lows, grid_dim=3, block_dim=256)
-        gpu.context.enqueue_function[remove_discontinuity[Self.SIZE]](self.aligned, self.lows, self.prepared, grid_dim=1, block_dim=256)
-        gpu.context.enqueue_function[field_minimum[Self.SIZE]](self.prepared, self.lows, grid_dim=3, block_dim=256)
-        gpu.context.enqueue_function[prepare_fft[Self.SIZE]](self.prepared, self.fft_input, self.lows, self.taper, Int32(1), grid_dim=3*Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[fft_axis[Self.SIZE]](self.fft_input, self.row, gpu.forward_twiddles, grid_dim=3*Self.N, block_dim=Self.N)
-        gpu.context.enqueue_function[fft_axis[Self.SIZE]](self.row, self.spectrum, gpu.forward_twiddles, grid_dim=3*Self.N, block_dim=Self.N)
-        gpu.context.enqueue_function[model_filters[Self.SIZE]](self.spectrum, self.weights, gpu.filters, grid_dim=Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[prepare_fft[Self.SIZE]](self.aligned, self.fft_input, self.lows, self.taper, Int32(0), grid_dim=3*Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[fft_axis[Self.SIZE]](self.fft_input, self.row, gpu.forward_twiddles, grid_dim=3*Self.N, block_dim=Self.N)
-        gpu.context.enqueue_function[fft_axis[Self.SIZE]](self.row, self.spectrum, gpu.forward_twiddles, grid_dim=3*Self.N, block_dim=Self.N)
-        gpu.context.enqueue_function[model_bands[Self.SIZE]](self.spectrum, self.weights, self.bands, grid_dim=3*LEVELS*Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[fft_axis[Self.SIZE]](self.bands, self.band_row, gpu.inverse_twiddles, grid_dim=3*LEVELS*Self.N, block_dim=Self.N)
-        gpu.context.enqueue_function[fft_axis[Self.SIZE]](self.band_row, self.band_result, gpu.inverse_twiddles, grid_dim=3*LEVELS*Self.N, block_dim=Self.N)
-        gpu.context.enqueue_function[normalize_model[Self.SIZE]](self.band_result, self.normalized, params, grid_dim=3*LEVELS, block_dim=256)
-        gpu.context.enqueue_function[fit_ar[Self.SIZE]](self.normalized, params, grid_dim=LEVELS, block_dim=256)
-        # Use a separate view of the latest source frame without any readback.
-        gpu.context.enqueue_function[copy_latest[Self.SIZE]](self.source, self.latest, grid_dim=Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[local_sort[Self.SIZE]](self.latest, self.keys0, self.indices0, grid_dim=Self.PIXELS//1024, block_dim=256)
-        comptime for stage in range(Self.MERGE_PASSES):
-            if stage % 2 == 0:
-                gpu.context.enqueue_function[merge_sort[Self.SIZE]](self.keys0, self.indices0, self.keys1, self.indices1, Int32(1024 << stage), Int32(Self.PIXELS), grid_dim=Self.PIXELS//256, block_dim=256)
-            else:
-                gpu.context.enqueue_function[merge_sort[Self.SIZE]](self.keys1, self.indices1, self.keys0, self.indices0, Int32(1024 << stage), Int32(Self.PIXELS), grid_dim=Self.PIXELS//256, block_dim=256)
-        gpu.context.enqueue_function[finish_model[Self.SIZE]](self.normalized, self.keys0, initial, params, self.source, grid_dim=2*LEVELS*Self.PIXELS//256, block_dim=256)
-        var status = gpu.context.enqueue_create_buffer[DType.int32](1)
-        gpu.context.enqueue_function[validate_model](params, status, grid_dim=1, block_dim=1)
-        with status.map_to_host() as host_status:
-            self.valid = host_status[0] != 0
-        gpu.context.synchronize()
+        self.fit(gpu.context, gpu.forward_twiddles, gpu.inverse_twiddles, gpu.filters, initial, params, v32)
         _ = host_source
         _ = host_constants
+
+    def fit_existing(
+        mut self, context: DeviceContext,
+        forward_twiddles: DeviceBuffer[DType.float32],
+        inverse_twiddles: DeviceBuffer[DType.float32],
+        filters: DeviceBuffer[DType.float32],
+        input: F64Ptr, velocity: F64Ptr,
+        initial: DeviceBuffer[DType.float32],
+        params: DeviceBuffer[DType.float32],
+        v32: Int32,
+    ) raises:
+        var host_source = List[Float32](length=10 * Self.PIXELS, fill=0)
+        for i in range(3 * Self.PIXELS):
+            var v = input[unsafe_offset=i]
+            var hi = Float32(v)
+            host_source[2 * i] = hi
+            host_source[2 * i + 1] = Float32(v - Float64(hi))
+        for i in range(2 * Self.PIXELS):
+            var v = velocity[unsafe_offset=i]
+            var hi = Float32(v)
+            host_source[6 * Self.PIXELS + 2 * i] = hi
+            host_source[6 * Self.PIXELS + 2 * i + 1] = Float32(v - Float64(hi))
+        self.source.enqueue_copy_from(host_source)
+        self.fit(context, forward_twiddles, inverse_twiddles, filters, initial, params, v32)
+        _ = host_source
+
+    def fit(
+        mut self, context: DeviceContext,
+        forward_twiddles: DeviceBuffer[DType.float32],
+        inverse_twiddles: DeviceBuffer[DType.float32],
+        filters: DeviceBuffer[DType.float32],
+        initial: DeviceBuffer[DType.float32],
+        params: DeviceBuffer[DType.float32],
+        v32: Int32,
+    ) raises:
+        context.enqueue_function[input_lows[Self.SIZE]](self.source, params, grid_dim=3, block_dim=256)
+        context.enqueue_function[align_history[Self.SIZE]](self.source, self.aligned, params, v32, grid_dim=3*Self.PIXELS//256, block_dim=256)
+        context.enqueue_function[field_minimum[Self.SIZE]](self.aligned, self.lows, grid_dim=3, block_dim=256)
+        context.enqueue_function[remove_discontinuity[Self.SIZE]](self.aligned, self.lows, self.prepared, grid_dim=1, block_dim=256)
+        context.enqueue_function[field_minimum[Self.SIZE]](self.prepared, self.lows, grid_dim=3, block_dim=256)
+        context.enqueue_function[prepare_fft[Self.SIZE]](self.prepared, self.fft_input, self.lows, self.taper, Int32(1), grid_dim=3*Self.PIXELS//256, block_dim=256)
+        enqueue_fft_2d[Self.SIZE, False](context, self.fft_input, self.row, self.spectrum, forward_twiddles, 3)
+        context.enqueue_function[model_filters[Self.SIZE]](self.spectrum, self.weights, filters, grid_dim=Self.PIXELS//256, block_dim=256)
+        context.enqueue_function[prepare_fft[Self.SIZE]](self.aligned, self.fft_input, self.lows, self.taper, Int32(0), grid_dim=3*Self.PIXELS//256, block_dim=256)
+        enqueue_fft_2d[Self.SIZE, False](context, self.fft_input, self.row, self.spectrum, forward_twiddles, 3)
+        context.enqueue_function[model_bands[Self.SIZE]](self.spectrum, self.weights, self.bands, grid_dim=3*LEVELS*Self.PIXELS//256, block_dim=256)
+        enqueue_fft_2d[Self.SIZE, True](context, self.bands, self.band_row, self.band_result, inverse_twiddles, 3*LEVELS)
+        context.enqueue_function[normalize_model[Self.SIZE]](self.band_result, self.normalized, params, grid_dim=3*LEVELS, block_dim=256)
+        context.enqueue_function[fit_ar[Self.SIZE]](self.normalized, params, grid_dim=LEVELS, block_dim=256)
+        context.enqueue_function[copy_latest[Self.SIZE]](self.source, self.latest, grid_dim=Self.PIXELS//256, block_dim=256)
+        context.enqueue_function[local_sort[Self.SIZE]](self.latest, self.keys0, self.indices0, grid_dim=Self.PIXELS//1024, block_dim=256)
+        comptime for stage in range(Self.MERGE_PASSES):
+            if stage % 2 == 0:
+                context.enqueue_function[merge_sorted_tiles[Self.SIZE]](self.keys0, self.indices0, self.keys1, self.indices1, Int32(1024 << stage), Int32(Self.PIXELS), grid_dim=Self.PIXELS//1024, block_dim=256)
+            else:
+                context.enqueue_function[merge_sorted_tiles[Self.SIZE]](self.keys1, self.indices1, self.keys0, self.indices0, Int32(1024 << stage), Int32(Self.PIXELS), grid_dim=Self.PIXELS//1024, block_dim=256)
+        context.enqueue_function[finish_model[Self.SIZE]](self.normalized, self.keys0, initial, params, self.source, grid_dim=2*LEVELS*Self.PIXELS//256, block_dim=256)
+        var status = context.enqueue_create_buffer[DType.int32](1)
+        context.enqueue_function[validate_model](params, status, grid_dim=1, block_dim=1)
+        with status.map_to_host() as host_status:
+            self.valid = host_status[0] != 0
+        context.synchronize()

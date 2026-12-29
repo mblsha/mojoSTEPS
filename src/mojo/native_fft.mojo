@@ -39,11 +39,30 @@ struct FFT[SIZE: Int = 192](Movable):
         external_call["mojosteps_fft_destroy", NoneType](self.inverse_plan)
 
     def forward(mut self, values: F64Ptr):
-        for i in range(Self.PIXELS):
-            self.real[i] = values[unsafe_offset=i]
+        var dst = data(self.real)
+        var i = 0
+        while i <= Self.PIXELS - 4:
+            dst.store[width=4](i, values.load[width=4](i))
+            i += 4
+        while i < Self.PIXELS:
+            dst[unsafe_offset=i] = values[unsafe_offset=i]
+            i += 1
         external_call["mojosteps_fft_execute", NoneType](self.forward_plan)
+
+    def forward_inplace(mut self):
+        external_call["mojosteps_fft_execute", NoneType](self.forward_plan)
+
+    def inverse_unscaled(mut self):
+        external_call["mojosteps_fft_execute", NoneType](self.inverse_plan)
 
     def inverse(mut self):
         external_call["mojosteps_fft_execute", NoneType](self.inverse_plan)
-        for i in range(Self.PIXELS):
-            self.real[i] /= Float64(Self.PIXELS)
+        var dst = data(self.real)
+        var scale = SIMD[DType.float64, 4](1.0 / Float64(Self.PIXELS))
+        var i = 0
+        while i <= Self.PIXELS - 4:
+            dst.store[width=4](i, dst.load[width=4](i) * scale)
+            i += 4
+        while i < Self.PIXELS:
+            dst[unsafe_offset=i] /= Float64(Self.PIXELS)
+            i += 1

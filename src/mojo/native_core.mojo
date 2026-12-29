@@ -7,20 +7,26 @@ The numerical method follows pySTEPS 1.21.2's spatial STEPS defaults used by
 this project. PocketFFT is a native math dependency; MAX supplies CPU parallelism.
 """
 
+from std.atomic import Atomic
 from std.ffi import external_call
 from std.math import sqrt, exp, log, cos, pow, isfinite
+from std.memory import Pointer
 from std.runtime import initialize_runtime
+from std.sys import get_defined_int
+from std.time import perf_counter_ns
 from max.algorithm import parallelize
 from native_fft import FFT, F64Ptr, N, PIXELS, FREQUENCIES, data
 from native_rng import MT19937
 from native_config import RuntimeOptions
 from native_fields import (
-    IndexPtr, sum_values, normalize, statistics, minimum, align, advect,
-    dilated_mask, sort_indices, probability_match,
+    IndexPtr, U64Ptr, I32Ptr, sum_values, sum_sq_diff, normalize, normalize_into, statistics,
+    minimum, align, advect, dilated_mask, sort_indices, probability_match,
+    probability_match_fast,
 )
 
 comptime LEVELS = 6
 comptime PI = 3.141592653589793238462643383279502884
+comptime CPU_PROFILE = get_defined_int["STEPS_CPU_PROFILE", 0]() != 0
 
 
 def decompose[SIZE: Int = 192](
@@ -31,20 +37,34 @@ def decompose[SIZE: Int = 192](
     comptime FREQUENCIES = SIZE * (SIZE // 2 + 1)
     fft.forward(source)
     var spectrum = List[Float64](length=2 * FREQUENCIES, fill=0)
-    var scratch = List[Float64](length=PIXELS, fill=0)
-    for i in range(2 * FREQUENCIES):
-        spectrum[i] = fft.complex[i]
+    var sp = data(spectrum)
+    var fc = data(fft.complex)
+    var i = 0
+    while i <= 2 * FREQUENCIES - 4:
+        sp.store[width=4](i, fc.load[width=4](i))
+        i += 4
+    while i < 2 * FREQUENCIES:
+        sp[unsafe_offset=i] = fc[unsafe_offset=i]
+        i += 1
     for level in range(LEVELS):
-        for i in range(FREQUENCIES):
-            var weight = weights[unsafe_offset=level * FREQUENCIES + i]
-            fft.complex[2 * i] = spectrum[2 * i] * weight
-            fft.complex[2 * i + 1] = spectrum[2 * i + 1] * weight
+        var wptr = weights + level * FREQUENCIES
+        var k = 0
+        while k <= FREQUENCIES - 2:
+            var w0 = wptr[unsafe_offset=k]
+            var w1 = wptr[unsafe_offset=k + 1]
+            var wv = SIMD[DType.float64, 4](w0, w0, w1, w1)
+            fc.store[width=4](2 * k, sp.load[width=4](2 * k) * wv)
+            k += 2
+        while k < FREQUENCIES:
+            var w = wptr[unsafe_offset=k]
+            fc[unsafe_offset=2 * k] = sp[unsafe_offset=2 * k] * w
+            fc[unsafe_offset=2 * k + 1] = sp[unsafe_offset=2 * k + 1] * w
+            k += 1
         fft.inverse()
-        var mean, deviation = normalize[SIZE](data(fft.real), data(scratch))
+        var mean, deviation = normalize_into[SIZE](data(fft.real), cascades + level * PIXELS)
         means[unsafe_offset=level] = mean
         deviations[unsafe_offset=level] = deviation
-        for i in range(PIXELS):
-            cascades[unsafe_offset=level * PIXELS + i] = fft.real[i]
+    _ = spectrum
 
 
 def correlation[SIZE: Int = 192](a: F64Ptr, b: F64Ptr) -> Float64:
@@ -84,110 +104,205 @@ struct Model[SIZE: Int = 192](Movable):
     comptime FREQUENCIES = Self.SIZE * (Self.SIZE // 2 + 1)
     var weights: List[Float64]
     var noise_filter: List[Float64]
+    var combined_filters: List[Float64]
     var initial: List[Float64]
     var means: List[Float64]
     var deviations: List[Float64]
     var coefficients: List[Float64]
     var target: List[Float64]
+    var target_wet: Int
     var direction: List[Float64]
 
-    def __init__(out self, input: F64Ptr, velocity: F64Ptr, velocity32: Bool):
+    def __init__(out self, input: F64Ptr, velocity: F64Ptr, velocity32: Bool, workers: Int = 1):
         self.weights = List[Float64](length=LEVELS * Self.FREQUENCIES, fill=0)
         self.noise_filter = List[Float64](length=Self.FREQUENCIES, fill=0)
+        self.combined_filters = List[Float64](length=LEVELS * Self.FREQUENCIES, fill=0)
         self.initial = List[Float64](length=2 * LEVELS * Self.PIXELS, fill=0)
         self.means = List[Float64](length=LEVELS, fill=0)
         self.deviations = List[Float64](length=LEVELS, fill=0)
         self.coefficients = List[Float64](length=LEVELS * 3, fill=0)
         self.target = List[Float64](length=Self.PIXELS, fill=0)
+        self.target_wet = 0
         self.direction = List[Float64](length=2 * Self.PIXELS, fill=0)
         var q = pow(Float64(Self.N) / 2.0, 1.0 / LEVELS)
+        var inv_log_q = 1.0 / log(q)
         var centers = List[Float64](length=LEVELS, fill=0)
         for level in range(LEVELS):
             var radius = (pow(q, Float64(level)) + pow(q, Float64(level + 1))) / 2.0
-            centers[level] = log(radius) / log(q)
-        for y in range(Self.N):
-            var fy = min(y, Self.N - y)
-            for x in range(Self.N // 2 + 1):
-                var i = y * (Self.N // 2 + 1) + x
-                var radius = sqrt(Float64(x * x + fy * fy))
-                var logarithm = 0.0
-                if radius > 0:
-                    logarithm = log(radius) / log(q)
-                var total = 0.0
-                for level in range(LEVELS):
-                    var difference = logarithm - centers[level]
-                    var weight = exp(-(difference * difference) / 0.5)
-                    self.weights[level * Self.FREQUENCIES + i] = weight
-                    total += weight
-                for level in range(LEVELS):
-                    self.weights[level * Self.FREQUENCIES + i] /= total
+            centers[level] = log(radius) * inv_log_q
+        var wptr = data(self.weights)
+        var cptr = data(centers)
+        var num_w = max(1, workers)
+        if num_w > 1 and Self.N >= 192:
+            def fill_weights_row(y: Int) {imm}:
+                var fy = min(y, Self.N - y)
+                var fy2 = fy * fy
+                var row_base = y * (Self.N // 2 + 1)
+                for x in range(Self.N // 2 + 1):
+                    var i = row_base + x
+                    var radius = sqrt(Float64(x * x + fy2))
+                    var logarithm = 0.0
+                    if radius > 0:
+                        logarithm = log(radius) * inv_log_q
+                    var total = 0.0
+                    for level in range(LEVELS):
+                        var difference = logarithm - cptr[unsafe_offset=level]
+                        var weight = exp(-(difference * difference) * 2.0)
+                        wptr[unsafe_offset=level * Self.FREQUENCIES + i] = weight
+                        total += weight
+                    var inv_total = 1.0 / total
+                    for level in range(LEVELS):
+                        wptr[unsafe_offset=level * Self.FREQUENCIES + i] *= inv_total
+            parallelize(fill_weights_row, Self.N, min(num_w, Self.N))
+        else:
+            for y in range(Self.N):
+                var fy = min(y, Self.N - y)
+                var fy2 = fy * fy
+                var row_base = y * (Self.N // 2 + 1)
+                for x in range(Self.N // 2 + 1):
+                    var i = row_base + x
+                    var radius = sqrt(Float64(x * x + fy2))
+                    var logarithm = 0.0
+                    if radius > 0:
+                        logarithm = log(radius) * inv_log_q
+                    var total = 0.0
+                    for level in range(LEVELS):
+                        var difference = logarithm - centers[level]
+                        var weight = exp(-(difference * difference) * 2.0)
+                        self.weights[level * Self.FREQUENCIES + i] = weight
+                        total += weight
+                    var inv_total = 1.0 / total
+                    for level in range(LEVELS):
+                        self.weights[level * Self.FREQUENCIES + i] *= inv_total
         for level in range(LEVELS):
             self.weights[level * Self.FREQUENCIES] = Float64(level == 0)
 
         var aligned = List[Float64](length=3 * Self.PIXELS, fill=0)
-        align[Self.SIZE](input, velocity, 2, data(aligned), velocity32)
-        align[Self.SIZE](input + Self.PIXELS, velocity, 1, data(aligned) + Self.PIXELS, velocity32)
-        for i in range(Self.PIXELS):
-            aligned[2 * Self.PIXELS + i] = input[unsafe_offset=2 * Self.PIXELS + i]
-            var vx = velocity[unsafe_offset=i]
-            var vy = velocity[unsafe_offset=Self.PIXELS + i]
-            var length = sqrt(vx * vx + vy * vy)
-            if velocity32:
-                var x32 = Float32(vx)
-                var y32 = Float32(vy)
-                var length32 = sqrt(x32 * x32 + y32 * y32)
-                length = Float64(length32)
-            if length > 1e-12:
-                self.direction[i] = vx / length
-                self.direction[Self.PIXELS + i] = vy / length
+        var aligned_ptr = data(aligned)
+        var dir_ptr = data(self.direction)
+        if num_w > 1:
+            def align_task(task: Int) {imm}:
+                if task == 0:
+                    align[Self.SIZE](input, velocity, 2, aligned_ptr, velocity32)
+                elif task == 1:
+                    align[Self.SIZE](input + Self.PIXELS, velocity, 1, aligned_ptr + Self.PIXELS, velocity32)
+                else:
+                    for i in range(Self.PIXELS):
+                        aligned_ptr[unsafe_offset=2 * Self.PIXELS + i] = input[unsafe_offset=2 * Self.PIXELS + i]
+                        var vx = velocity[unsafe_offset=i]
+                        var vy = velocity[unsafe_offset=Self.PIXELS + i]
+                        var length = sqrt(vx * vx + vy * vy)
+                        if velocity32:
+                            var x32 = Float32(vx)
+                            var y32 = Float32(vy)
+                            var length32 = sqrt(x32 * x32 + y32 * y32)
+                            length = Float64(length32)
+                        if length > 1e-12:
+                            dir_ptr[unsafe_offset=i] = vx / length
+                            dir_ptr[unsafe_offset=Self.PIXELS + i] = vy / length
+                            if velocity32:
+                                dir_ptr[unsafe_offset=i] = Float64(Float32(vx) / Float32(length))
+                                dir_ptr[unsafe_offset=Self.PIXELS + i] = Float64(Float32(vy) / Float32(length))
+            parallelize(align_task, 3, min(num_w, 3))
+        else:
+            align[Self.SIZE](input, velocity, 2, aligned_ptr, velocity32)
+            align[Self.SIZE](input + Self.PIXELS, velocity, 1, aligned_ptr + Self.PIXELS, velocity32)
+            for i in range(Self.PIXELS):
+                aligned[2 * Self.PIXELS + i] = input[unsafe_offset=2 * Self.PIXELS + i]
+                var vx = velocity[unsafe_offset=i]
+                var vy = velocity[unsafe_offset=Self.PIXELS + i]
+                var length = sqrt(vx * vx + vy * vy)
                 if velocity32:
-                    self.direction[i] = Float64(Float32(vx) / Float32(length))
-                    self.direction[Self.PIXELS + i] = Float64(Float32(vy) / Float32(length))
+                    var x32 = Float32(vx)
+                    var y32 = Float32(vy)
+                    var length32 = sqrt(x32 * x32 + y32 * y32)
+                    length = Float64(length32)
+                if length > 1e-12:
+                    self.direction[i] = vx / length
+                    self.direction[Self.PIXELS + i] = vy / length
+                    if velocity32:
+                        self.direction[i] = Float64(Float32(vx) / Float32(length))
+                        self.direction[Self.PIXELS + i] = Float64(Float32(vy) / Float32(length))
 
-        var low = minimum[Self.SIZE](data(aligned))
-        for i in range(3 * Self.PIXELS):
-            low = min(low, aligned[i])
+        var low = minimum[Self.SIZE](aligned_ptr)
+        low = min(low, minimum[Self.SIZE](aligned_ptr + Self.PIXELS))
+        low = min(low, minimum[Self.SIZE](aligned_ptr + 2 * Self.PIXELS))
         var first_wet = Float64(1e300)
         for i in range(3 * Self.PIXELS):
-            if aligned[i] > low:
-                first_wet = min(first_wet, aligned[i])
+            var v = aligned[i]
+            if v > low:
+                first_wet = min(first_wet, v)
         var discontinuity = first_wet - low
-        var fft = FFT[Self.SIZE]()
-        var temporary = List[Float64](length=Self.PIXELS, fill=0)
-        var sum_spectrum = List[Float64](length=2 * Self.FREQUENCIES, fill=0)
-        for frame in range(3):
+
+        var frame_spectra = List[Float64](length=3 * 2 * Self.FREQUENCIES, fill=0)
+        var fs_ptr = data(frame_spectra)
+        var cascades = List[Float64](length=3 * LEVELS * Self.PIXELS, fill=0)
+        var casc_ptr = data(cascades)
+        var frame_means = List[Float64](length=3 * LEVELS, fill=0)
+        var frame_devs = List[Float64](length=3 * LEVELS, fill=0)
+        var fm_ptr = data(frame_means)
+        var fd_ptr = data(frame_devs)
+
+        def process_frame(frame: Int) {imm}:
+            var fft = FFT[Self.SIZE]()
+            var rptr = data(fft.real)
             var frame_min = Float64(1e300)
+            var src = aligned_ptr + frame * Self.PIXELS
             for i in range(Self.PIXELS):
-                var value = aligned[frame * Self.PIXELS + i]
+                var value = src[unsafe_offset=i]
                 if value > low:
                     value -= discontinuity
-                temporary[i] = value
+                rptr[unsafe_offset=i] = value
                 frame_min = min(frame_min, value)
-            for i in range(Self.PIXELS):
-                var xx = Float64(i % Self.N) / Float64(Self.N) - 0.5
-                var yy = Float64(i // Self.N) / Float64(Self.N) - 0.5
-                var radius = sqrt(xx * xx + yy * yy)
-                var taper = 1.0
-                if radius >= 0.5:
-                    taper = 0.0
-                elif radius > 0.4:
-                    taper = 0.5 * (1.0 + cos(PI * (radius / 0.1 - 4.0)))
-                temporary[i] = (temporary[i] - frame_min) * taper
-            fft.forward(data(temporary))
+            var inv_n = 1.0 / Float64(Self.N)
+            for iy in range(Self.N):
+                var yy = Float64(iy) * inv_n - 0.5
+                var yy2 = yy * yy
+                var row = iy * Self.N
+                for ix in range(Self.N):
+                    var xx = Float64(ix) * inv_n - 0.5
+                    var radius = sqrt(xx * xx + yy2)
+                    var taper = 1.0
+                    if radius >= 0.5:
+                        taper = 0.0
+                    elif radius > 0.4:
+                        taper = 0.5 * (1.0 + cos(PI * (radius / 0.1 - 4.0)))
+                    var idx = row + ix
+                    rptr[unsafe_offset=idx] = (rptr[unsafe_offset=idx] - frame_min) * taper
+            fft.forward_inplace()
+            var dst_s = fs_ptr + frame * 2 * Self.FREQUENCIES
+            var fc = data(fft.complex)
             for i in range(2 * Self.FREQUENCIES):
-                sum_spectrum[i] += fft.complex[i]
-        for i in range(Self.FREQUENCIES):
-            var re = sum_spectrum[2 * i] / 3.0
-            var im = sum_spectrum[2 * i + 1] / 3.0
-            self.noise_filter[i] = sqrt(re * re + im * im)
+                dst_s[unsafe_offset=i] = fc[unsafe_offset=i]
+            decompose[Self.SIZE](fft, src, wptr, casc_ptr + frame * LEVELS * Self.PIXELS, fm_ptr + frame * LEVELS, fd_ptr + frame * LEVELS)
 
-        var cascades = List[Float64](length=3 * LEVELS * Self.PIXELS, fill=0)
-        for frame in range(3):
-            decompose[Self.SIZE](fft, data(aligned) + frame * Self.PIXELS, data(self.weights), data(cascades) + frame * LEVELS * Self.PIXELS, data(self.means), data(self.deviations))
+        if num_w > 1:
+            parallelize(process_frame, 3, min(num_w, 3))
+        else:
+            for frame in range(3):
+                process_frame(frame)
+
         for level in range(LEVELS):
-            var latest = data(cascades) + 2 * LEVELS * Self.PIXELS + level * Self.PIXELS
-            var lag1 = data(cascades) + LEVELS * Self.PIXELS + level * Self.PIXELS
-            var lag2 = data(cascades) + level * Self.PIXELS
+            self.means[level] = frame_means[2 * LEVELS + level]
+            self.deviations[level] = frame_devs[2 * LEVELS + level]
+
+        var nf_ptr = data(self.noise_filter)
+        var cf_ptr = data(self.combined_filters)
+        for i in range(Self.FREQUENCIES):
+            var re = (fs_ptr[unsafe_offset=2 * i] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i]) / 3.0
+            var im = (fs_ptr[unsafe_offset=2 * i + 1] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i + 1] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i + 1]) / 3.0
+            var nf = sqrt(re * re + im * im)
+            nf_ptr[unsafe_offset=i] = nf
+            for level in range(LEVELS):
+                cf_ptr[unsafe_offset=level * Self.FREQUENCIES + i] = nf * wptr[unsafe_offset=level * Self.FREQUENCIES + i]
+
+        var coeff_ptr = data(self.coefficients)
+        var init_ptr = data(self.initial)
+
+        def fit_level(level: Int) {imm}:
+            var latest = casc_ptr + 2 * LEVELS * Self.PIXELS + level * Self.PIXELS
+            var lag1 = casc_ptr + LEVELS * Self.PIXELS + level * Self.PIXELS
+            var lag2 = casc_ptr + level * Self.PIXELS
             var g1 = correlation[Self.SIZE](latest, lag1)
             var g2 = correlation[Self.SIZE](latest, lag2)
             g2 = max(g2, 2.0 * g1 * g2 - 1.0)
@@ -200,95 +315,277 @@ struct Model[SIZE: Int = 192](Movable):
             var p0 = g1 - g1 * p1
             var innovation = 1.0 - g1 * p0
             innovation -= g2 * p1
-            self.coefficients[3 * level] = p0
-            self.coefficients[3 * level + 1] = p1
-            self.coefficients[3 * level + 2] = sqrt(max(0.0, innovation))
-            for i in range(Self.PIXELS):
-                self.initial[level * Self.PIXELS + i] = lag1[unsafe_offset=i]
-                self.initial[(LEVELS + level) * Self.PIXELS + i] = latest[unsafe_offset=i]
+            coeff_ptr[unsafe_offset=3 * level] = p0
+            coeff_ptr[unsafe_offset=3 * level + 1] = p1
+            coeff_ptr[unsafe_offset=3 * level + 2] = sqrt(max(0.0, innovation))
+            var dst_lag1 = init_ptr + level * Self.PIXELS
+            var dst_latest = init_ptr + (LEVELS + level) * Self.PIXELS
+            var i = 0
+            while i <= Self.PIXELS - 4:
+                dst_lag1.store[width=4](i, lag1.load[width=4](i))
+                dst_latest.store[width=4](i, latest.load[width=4](i))
+                i += 4
+            while i < Self.PIXELS:
+                dst_lag1[unsafe_offset=i] = lag1[unsafe_offset=i]
+                dst_latest[unsafe_offset=i] = latest[unsafe_offset=i]
+                i += 1
+
+        if num_w > 1:
+            parallelize(fit_level, LEVELS, min(num_w, LEVELS))
+        else:
+            for level in range(LEVELS):
+                fit_level(level)
+
         var order = List[Int](length=Self.PIXELS, fill=0)
         for i in range(Self.PIXELS):
             order[i] = i
         sort_indices(input + 2 * Self.PIXELS, order.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), 0, Self.PIXELS - 1)
         for i in range(Self.PIXELS):
             self.target[i] = input[unsafe_offset=2 * Self.PIXELS + order[i]]
+        var tmin = self.target[0]
+        var twet = 0
+        for i in range(Self.PIXELS):
+            twet += Int(self.target[i] > tmin)
+        self.target_wet = twet
+        _ = centers
+        _ = aligned
+        _ = frame_spectra
+        _ = frame_means
+        _ = frame_devs
         _ = cascades
+        _ = order
 
 
-def simulate_member[SIZE: Int = 192](
-    weights: F64Ptr, noise_filter: F64Ptr, initial: F64Ptr,
+struct MemberWorkspace[SIZE: Int = 192](Movable):
+    comptime PIXELS = Self.SIZE * Self.SIZE
+    comptime FREQUENCIES = Self.SIZE * (Self.SIZE // 2 + 1)
+    var fft: FFT[Self.SIZE]
+    var spectrum: List[Float64]
+    var state: List[Float64]
+    var field: List[Float64]
+    var matched: List[Float64]
+    var mask: List[Float64]
+    var displacement: List[Float64]
+    var perturbed_velocity: List[Float64]
+    var indices: List[Int]
+    var keys0: List[UInt64]
+    var keys1: List[UInt64]
+    var idx0: List[Int32]
+    var idx1: List[Int32]
+
+    def __init__(out self):
+        self.fft = FFT[Self.SIZE]()
+        self.spectrum = List[Float64](length=2 * Self.FREQUENCIES, fill=0)
+        self.state = List[Float64](length=2 * LEVELS * Self.PIXELS, fill=0)
+        self.field = List[Float64](length=Self.PIXELS, fill=0)
+        self.matched = List[Float64](length=Self.PIXELS, fill=0)
+        self.mask = List[Float64](length=Self.PIXELS, fill=0)
+        self.displacement = List[Float64](length=2 * Self.PIXELS, fill=0)
+        self.perturbed_velocity = List[Float64](length=2 * Self.PIXELS, fill=0)
+        self.indices = List[Int](length=Self.PIXELS, fill=0)
+        self.keys0 = List[UInt64](length=Self.PIXELS, fill=0)
+        self.keys1 = List[UInt64](length=Self.PIXELS, fill=0)
+        self.idx0 = List[Int32](length=Self.PIXELS, fill=0)
+        self.idx1 = List[Int32](length=Self.PIXELS, fill=0)
+
+
+def simulate_member_ws[SIZE: Int = 192](
+    mut ws: MemberWorkspace[SIZE],
+    combined_filters: F64Ptr, initial: F64Ptr,
     means: F64Ptr, deviations: F64Ptr, coefficients: F64Ptr,
-    target: F64Ptr, direction: F64Ptr, velocity: F64Ptr,
-    latest: F64Ptr, seed: UInt32, eps_par: Float64, eps_perp: Float64,
+    target: F64Ptr, target_wet: Int, direction: F64Ptr, velocity: F64Ptr,
+    initial_mask: F64Ptr, seed: UInt32, eps_par: Float64, eps_perp: Float64,
     leads: Int, output: F64Ptr, options: RuntimeOptions,
+    member_id: Int = 0,
 ):
     comptime PIXELS = SIZE * SIZE
     comptime FREQUENCIES = SIZE * (SIZE // 2 + 1)
+    var t_start = 0
+    var t_setup = 0
+    var t_rng = 0
+    var t_noise_fft = 0
+    var t_decompose = 0
+    var t_evolve = 0
+    var t_cdf = 0
+    var t_mask = 0
+    var t_advect = 0
+    comptime if CPU_PROFILE:
+        t_start = perf_counter_ns()
     var rng = MT19937(seed)
     _ = rng.below(UInt32(1000000000))
-    var fft = FFT[SIZE]()
-    var state = List[Float64](length=2 * LEVELS * PIXELS, fill=0)
-    for i in range(2 * LEVELS * PIXELS):
-        state[i] = initial[unsafe_offset=i]
-    var noise = List[Float64](length=PIXELS, fill=0)
-    var noise_cascades = List[Float64](length=LEVELS * PIXELS, fill=0)
-    var noise_means = List[Float64](length=LEVELS, fill=0)
-    var noise_deviations = List[Float64](length=LEVELS, fill=0)
-    var scratch = List[Float64](length=PIXELS, fill=0)
-    var field = List[Float64](length=PIXELS, fill=0)
-    var matched = List[Float64](length=PIXELS, fill=0)
-    var mask = List[Float64](length=PIXELS, fill=0)
-    var displacement = List[Float64](length=2 * PIXELS, fill=0)
-    var perturbed_velocity = List[Float64](length=2 * PIXELS, fill=0)
-    var indices = List[Int](length=PIXELS, fill=0)
-    var ip = indices.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    dilated_mask[SIZE](latest, data(mask), ip, options.precip_thr, options.mask_radius())
+    var state_ptr = data(ws.state)
+    var mask_ptr = data(ws.mask)
+    var disp_ptr = data(ws.displacement)
+    var i_init = 0
+    while i_init <= 2 * LEVELS * PIXELS - 4:
+        state_ptr.store[width=4](i_init, initial.load[width=4](i_init))
+        i_init += 4
+    while i_init < 2 * LEVELS * PIXELS:
+        state_ptr[unsafe_offset=i_init] = initial[unsafe_offset=i_init]
+        i_init += 1
+    var i_m = 0
+    while i_m <= PIXELS - 4:
+        mask_ptr.store[width=4](i_m, initial_mask.load[width=4](i_m))
+        disp_ptr.store[width=4](i_m, SIMD[DType.float64, 4](0))
+        disp_ptr.store[width=4](PIXELS + i_m, SIMD[DType.float64, 4](0))
+        i_m += 4
+    while i_m < PIXELS:
+        mask_ptr[unsafe_offset=i_m] = initial_mask[unsafe_offset=i_m]
+        disp_ptr[unsafe_offset=i_m] = 0.0
+        disp_ptr[unsafe_offset=PIXELS + i_m] = 0.0
+        i_m += 1
+    var sp = data(ws.spectrum)
+    var fc = data(ws.fft.complex)
+    var fr = data(ws.fft.real)
+    var fld = data(ws.field)
+    var mtd = data(ws.matched)
+    var pv = data(ws.perturbed_velocity)
+    var ip = ws.indices.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var k0 = ws.keys0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var k1 = ws.keys1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ix0 = ws.idx0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ix1 = ws.idx1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var inv_vel_scale = 1.0 / options.velocity_scale()
+    comptime if CPU_PROFILE:
+        var now = perf_counter_ns()
+        t_setup += now - t_start
+        t_start = now
     for lead in range(leads):
-        for i in range(PIXELS):
-            noise[i] = rng.normal()
-        fft.forward(data(noise))
-        for i in range(FREQUENCIES):
-            fft.complex[2 * i] *= noise_filter[unsafe_offset=i]
-            fft.complex[2 * i + 1] *= noise_filter[unsafe_offset=i]
-        fft.inverse()
-        _ = normalize[SIZE](data(fft.real), data(scratch))
-        decompose[SIZE](fft, data(fft.real), weights, data(noise_cascades), data(noise_means), data(noise_deviations))
+        rng.fill_normals(fr, PIXELS)
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_rng += now - t_start
+            t_start = now
+        ws.fft.forward_inplace()
+        var j = 0
+        while j <= 2 * FREQUENCIES - 4:
+            sp.unsafe_store[width=4](j, fc.unsafe_load[width=4](j))
+            j += 4
+        while j < 2 * FREQUENCIES:
+            sp[unsafe_offset=j] = fc[unsafe_offset=j]
+            j += 1
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_noise_fft += now - t_start
+            t_start = now
+        var low = Float64(1e300)
         for level in range(LEVELS):
-            var p0 = coefficients[unsafe_offset=level * 3]
-            var p1 = coefficients[unsafe_offset=level * 3 + 1]
-            var pe = coefficients[unsafe_offset=level * 3 + 2]
-            for i in range(PIXELS):
-                var old_index = level * PIXELS + i
-                var recent_index = (LEVELS + level) * PIXELS + i
-                var recent = state[recent_index]
-                var value = p0 * recent
-                value += p1 * state[old_index]
-                value += pe * noise_cascades[old_index]
-                state[old_index] = recent
-                state[recent_index] = value
-        for i in range(PIXELS):
-            var value = 0.0
-            for level in range(LEVELS):
-                value += state[(LEVELS + level) * PIXELS + i] * deviations[unsafe_offset=level] + means[unsafe_offset=level]
-            field[i] = value
-        var low = minimum[SIZE](data(field))
-        for i in range(PIXELS):
-            field[i] = low + (field[i] - low) * mask[i]
-            if not field[i] > low:
-                field[i] = low
-        probability_match[SIZE](data(field), target, ip, data(matched))
-        dilated_mask[SIZE](data(matched), data(mask), ip, options.precip_thr, options.mask_radius())
+            var wptr = combined_filters + level * FREQUENCIES
+            var k = 0
+            while k <= FREQUENCIES - 2:
+                var w0 = wptr[unsafe_offset=k]
+                var w1 = wptr[unsafe_offset=k + 1]
+                var wv = SIMD[DType.float64, 4](w0, w0, w1, w1)
+                fc.unsafe_store[width=4](2 * k, sp.unsafe_load[width=4](2 * k) * wv)
+                k += 2
+            while k < FREQUENCIES:
+                var w = wptr[unsafe_offset=k]
+                fc[unsafe_offset=2 * k] = sp[unsafe_offset=2 * k] * w
+                fc[unsafe_offset=2 * k + 1] = sp[unsafe_offset=2 * k + 1] * w
+                k += 1
+            ws.fft.inverse_unscaled()
+            # Fuse normalize(fr) + AR(2) evolve + recompose into fld (only 4 streams per level!)
+            var n_mean = sum_values(fr, PIXELS) / Float64(PIXELS)
+            var n_dev = sqrt(sum_sq_diff(fr, PIXELS, n_mean) / Float64(PIXELS))
+            var inv_ndev = 1.0 / n_dev
+            var p0_v = SIMD[DType.float64, 4](coefficients[unsafe_offset=level * 3])
+            var p1_v = SIMD[DType.float64, 4](coefficients[unsafe_offset=level * 3 + 1])
+            var pe_v = SIMD[DType.float64, 4](coefficients[unsafe_offset=level * 3 + 2] * inv_ndev)
+            var nm_v = SIMD[DType.float64, 4](n_mean)
+            var dev_v = SIMD[DType.float64, 4](deviations[unsafe_offset=level])
+            var mean_v = SIMD[DType.float64, 4](means[unsafe_offset=level])
+            var old_ptr = state_ptr + level * PIXELS
+            var rec_ptr = state_ptr + (LEVELS + level) * PIXELS
+            if level == 0:
+                var p = 0
+                while p <= PIXELS - 4:
+                    var recent = rec_ptr.unsafe_load[width=4](p)
+                    var n_val = fr.unsafe_load[width=4](p) - nm_v
+                    var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
+                    old_ptr.unsafe_store[width=4](p, recent)
+                    rec_ptr.unsafe_store[width=4](p, val)
+                    fld.unsafe_store[width=4](p, val * dev_v + mean_v)
+                    p += 4
+            elif level == LEVELS - 1:
+                var low_v = SIMD[DType.float64, 4](1e300)
+                var p = 0
+                while p <= PIXELS - 4:
+                    var recent = rec_ptr.unsafe_load[width=4](p)
+                    var n_val = fr.unsafe_load[width=4](p) - nm_v
+                    var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
+                    old_ptr.unsafe_store[width=4](p, recent)
+                    rec_ptr.unsafe_store[width=4](p, val)
+                    var acc = fld.unsafe_load[width=4](p) + (val * dev_v + mean_v)
+                    fld.unsafe_store[width=4](p, acc)
+                    low_v = min(low_v, acc)
+                    p += 4
+                low = min(min(low_v[0], low_v[1]), min(low_v[2], low_v[3]))
+            else:
+                var p = 0
+                while p <= PIXELS - 4:
+                    var recent = rec_ptr.unsafe_load[width=4](p)
+                    var n_val = fr.unsafe_load[width=4](p) - nm_v
+                    var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
+                    old_ptr.unsafe_store[width=4](p, recent)
+                    rec_ptr.unsafe_store[width=4](p, val)
+                    fld.unsafe_store[width=4](p, fld.unsafe_load[width=4](p) + (val * dev_v + mean_v))
+                    p += 4
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_decompose += now - t_start
+            t_start = now
+        var low_splat = SIMD[DType.float64, 4](low)
+        var pm = 0
+        while pm <= PIXELS - 4:
+            var v = fld.unsafe_load[width=4](pm)
+            var m = mask_ptr.unsafe_load[width=4](pm)
+            var out_v = low_splat + (v - low_splat) * m
+            out_v = out_v.gt(low_splat).select(out_v, low_splat)
+            fld.unsafe_store[width=4](pm, out_v)
+            pm += 4
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_evolve += now - t_start
+            t_start = now
+        probability_match_fast[SIZE](fld, target, low, target_wet, k0, k1, ix0, ix1, mtd)
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_cdf += now - t_start
+            t_start = now
+        dilated_mask[SIZE](mtd, mask_ptr, ip, options.precip_thr, options.mask_radius())
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_mask += now - t_start
+            t_start = now
         var minutes = Float64(lead + 1) * options.timestep
-        var along = (10.88 * pow(minutes, 0.23) - 7.68) * eps_par
-        var across = (5.76 * pow(minutes, 0.31) - 2.72) * eps_perp
-        for i in range(PIXELS):
-            var vx = direction[unsafe_offset=i]
-            var vy = direction[unsafe_offset=PIXELS + i]
-            perturbed_velocity[i] = velocity[unsafe_offset=i] + (along * vx - across * vy) / options.velocity_scale()
-            perturbed_velocity[PIXELS + i] = velocity[unsafe_offset=PIXELS + i] + (along * vy + across * vx) / options.velocity_scale()
-        advect[SIZE](data(matched), data(perturbed_velocity), data(displacement), lead == 0, output + lead * PIXELS)
-    # Untracked C-ABI pointers must not outlive their owning Lists.
-    _ = indices
+        var along = (10.88 * pow(minutes, 0.23) - 7.68) * eps_par * inv_vel_scale
+        var across = (5.76 * pow(minutes, 0.31) - 2.72) * eps_perp * inv_vel_scale
+        var along_v = SIMD[DType.float64, 4](along)
+        var across_v = SIMD[DType.float64, 4](across)
+        var pv_y = pv + PIXELS
+        var vel_y = velocity + PIXELS
+        var dir_y = direction + PIXELS
+        var iv = 0
+        while iv <= PIXELS - 4:
+            var vx = direction.load[width=4](iv)
+            var vy = dir_y.load[width=4](iv)
+            pv.store[width=4](iv, velocity.load[width=4](iv) + (along_v * vx - across_v * vy))
+            pv_y.store[width=4](iv, vel_y.load[width=4](iv) + (along_v * vy + across_v * vx))
+            iv += 4
+        while iv < PIXELS:
+            var vx = direction[unsafe_offset=iv]
+            var vy = dir_y[unsafe_offset=iv]
+            pv[unsafe_offset=iv] = velocity[unsafe_offset=iv] + (along * vx - across * vy)
+            pv_y[unsafe_offset=iv] = vel_y[unsafe_offset=iv] + (along * vy + across * vx)
+            iv += 1
+        advect[SIZE](mtd, pv, disp_ptr, lead == 0, output + lead * PIXELS)
+        comptime if CPU_PROFILE:
+            var now = perf_counter_ns()
+            t_advect += now - t_start
+            t_start = now
+    comptime if CPU_PROFILE:
+        if member_id == 0:
+            print("STEPS_CPU_M0 setup", Float64(t_setup) * 1e-6, "rng", Float64(t_rng) * 1e-6, "noise_fft", Float64(t_noise_fft) * 1e-6, "decompose", Float64(t_decompose) * 1e-6, "evolve", Float64(t_evolve) * 1e-6, "cdf", Float64(t_cdf) * 1e-6, "mask", Float64(t_mask) * 1e-6, "advect", Float64(t_advect) * 1e-6)
 
 
 def forecast_native[SIZE: Int = 192](
@@ -314,13 +611,16 @@ def forecast_native[SIZE: Int = 192](
                     output[unsafe_offset=(member * leads + lead) * PIXELS + i] = input[unsafe_offset=2 * PIXELS + i]
         return 0
     initialize_runtime()
-    var model = Model[SIZE](input, velocity, velocity_float32 != 0)
+    var model = Model[SIZE](input, velocity, velocity_float32 != 0, workers)
     for i in range(LEVELS):
         if not isfinite(model.deviations[i]) or model.deviations[i] <= 0:
             return 2
     for i in range(3 * LEVELS):
         if not isfinite(model.coefficients[i]):
             return 2
+    var initial_mask = List[Float64](length=PIXELS, fill=0)
+    var init_dist = List[Int](length=PIXELS, fill=0)
+    dilated_mask[SIZE](input + 2 * PIXELS, data(initial_mask), init_dist.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), options.precip_thr, options.mask_radius())
     var seeds = List[UInt32](length=members, fill=0)
     var par = List[Float64](length=members, fill=0)
     var perp = List[Float64](length=members, fill=0)
@@ -336,21 +636,42 @@ def forecast_native[SIZE: Int = 192](
     var seed_pointer = seeds.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var par_pointer = data(par)
     var perp_pointer = data(perp)
-    var weights = data(model.weights)
-    var noise_filter = data(model.noise_filter)
+    var combined_filters = data(model.combined_filters)
     var initial = data(model.initial)
     var means = data(model.means)
     var deviations = data(model.deviations)
     var coefficients = data(model.coefficients)
     var target = data(model.target)
+    var target_wet = model.target_wet
     var direction = data(model.direction)
+    var initial_mask_ptr = data(initial_mask)
+    var num_workers = min(workers, members)
+    var next_member = Atomic[Int64](0)
+    var counter_ptr = Pointer(to=next_member).unsafe_origin_cast[MutUntrackedOrigin]()
 
-    def member_forecast(member: Int) {imm}:
-        simulate_member[SIZE](weights, noise_filter, initial, means, deviations, coefficients, target, direction, velocity, input + 2 * PIXELS, seed_pointer[unsafe_offset=member], par_pointer[unsafe_offset=member], perp_pointer[unsafe_offset=member], leads, output + member * leads * PIXELS, options)
+    def worker_loop(_worker_id: Int) {imm}:
+        var ws = MemberWorkspace[SIZE]()
+        while True:
+            var member = Int(counter_ptr[].fetch_add(1))
+            if member >= members:
+                break
+            simulate_member_ws[SIZE](
+                ws, combined_filters, initial, means, deviations, coefficients,
+                target, target_wet, direction, velocity, initial_mask_ptr,
+                seed_pointer[unsafe_offset=member], par_pointer[unsafe_offset=member],
+                perp_pointer[unsafe_offset=member], leads,
+                output + member * leads * PIXELS, options, member,
+            )
 
-    parallelize(member_forecast, members, min(workers, members))
+    if num_workers == 1:
+        worker_loop(0)
+    else:
+        parallelize(worker_loop, num_workers, num_workers)
     # Mojo drops values at their last use; raw-pointer captures do not extend
     # ownership. Retain the model and RNG/perturbation arrays through the join.
+    _ = next_member
+    _ = initial_mask
+    _ = init_dist
     _ = model
     _ = seeds
     _ = par

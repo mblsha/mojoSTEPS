@@ -6,9 +6,11 @@
 from std.math import floor, sqrt, nan
 from native_fft import N, PIXELS, F64Ptr
 from native_config import PRECIP_THR, MASK_RADIUS
-from std.memory import Pointer
+from std.memory import Pointer, bitcast
 
 comptime IndexPtr = Pointer[Int, MutUntrackedOrigin]
+comptime U64Ptr = Pointer[UInt64, MutUntrackedOrigin]
+comptime I32Ptr = Pointer[Int32, MutUntrackedOrigin]
 
 
 def sum_values(values: F64Ptr, count: Int) -> Float64:
@@ -21,17 +23,47 @@ def sum_values(values: F64Ptr, count: Int) -> Float64:
         var half = count // 2
         half -= half % 8
         return sum_values(values, half) + sum_values(values + half, count - half)
-    var sums = SIMD[DType.float64, 8](0)
-    for j in range(8):
-        sums[j] = values[unsafe_offset=j]
+    var s0 = values.load[width=4](0)
+    var s1 = values.load[width=4](4)
     var i = 8
     while i <= count - 8:
-        for j in range(8):
-            sums[j] += values[unsafe_offset=i + j]
+        s0 += values.load[width=4](i)
+        s1 += values.load[width=4](i + 4)
         i += 8
-    var result = ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]))
+    var result = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
     while i < count:
         result += values[unsafe_offset=i]
+        i += 1
+    return result
+
+
+def sum_sq_diff(values: F64Ptr, count: Int, mean: Float64) -> Float64:
+    if count < 8:
+        var total = -0.0
+        for i in range(count):
+            var d = values[unsafe_offset=i] - mean
+            total += d * d
+        return total
+    if count > 128:
+        var half = count // 2
+        half -= half % 8
+        return sum_sq_diff(values, half, mean) + sum_sq_diff(values + half, count - half, mean)
+    var mv = SIMD[DType.float64, 4](mean)
+    var d0 = values.load[width=4](0) - mv
+    var d1 = values.load[width=4](4) - mv
+    var s0 = d0 * d0
+    var s1 = d1 * d1
+    var i = 8
+    while i <= count - 8:
+        var a0 = values.load[width=4](i) - mv
+        var a1 = values.load[width=4](i + 4) - mv
+        s0 += a0 * a0
+        s1 += a1 * a1
+        i += 8
+    var result = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
+    while i < count:
+        var d = values[unsafe_offset=i] - mean
+        result += d * d
         i += 1
     return result
 
@@ -39,36 +71,66 @@ def sum_values(values: F64Ptr, count: Int) -> Float64:
 def statistics[SIZE: Int = 192](values: F64Ptr, scratch: F64Ptr) -> Tuple[Float64, Float64]:
     comptime PIXELS = SIZE * SIZE
     var mean = sum_values(values, PIXELS) / Float64(PIXELS)
-    for i in range(PIXELS):
-        var difference = values[unsafe_offset=i] - mean
-        scratch[unsafe_offset=i] = difference * difference
-    return mean, sqrt(sum_values(scratch, PIXELS) / Float64(PIXELS))
+    return mean, sqrt(sum_sq_diff(values, PIXELS, mean) / Float64(PIXELS))
 
 
 def normalize[SIZE: Int = 192](values: F64Ptr, scratch: F64Ptr) -> Tuple[Float64, Float64]:
     comptime PIXELS = SIZE * SIZE
     var mean, deviation = statistics[SIZE](values, scratch)
-    for i in range(PIXELS):
-        values[unsafe_offset=i] = (values[unsafe_offset=i] - mean) / deviation
+    var inv_dev = 1.0 / deviation
+    var mv = SIMD[DType.float64, 4](mean)
+    var iv = SIMD[DType.float64, 4](inv_dev)
+    var i = 0
+    while i <= PIXELS - 4:
+        values.store[width=4](i, (values.load[width=4](i) - mv) * iv)
+        i += 4
+    while i < PIXELS:
+        values[unsafe_offset=i] = (values[unsafe_offset=i] - mean) * inv_dev
+        i += 1
+    return mean, deviation
+
+
+def normalize_into[SIZE: Int = 192](values: F64Ptr, output: F64Ptr) -> Tuple[Float64, Float64]:
+    comptime PIXELS = SIZE * SIZE
+    var mean = sum_values(values, PIXELS) / Float64(PIXELS)
+    var deviation = sqrt(sum_sq_diff(values, PIXELS, mean) / Float64(PIXELS))
+    var inv_dev = 1.0 / deviation
+    var mv = SIMD[DType.float64, 4](mean)
+    var iv = SIMD[DType.float64, 4](inv_dev)
+    var i = 0
+    while i <= PIXELS - 4:
+        output.store[width=4](i, (values.load[width=4](i) - mv) * iv)
+        i += 4
+    while i < PIXELS:
+        output[unsafe_offset=i] = (values[unsafe_offset=i] - mean) * inv_dev
+        i += 1
     return mean, deviation
 
 
 def minimum[SIZE: Int = 192](values: F64Ptr) -> Float64:
     comptime PIXELS = SIZE * SIZE
-    var result = values[unsafe_offset=0]
-    for i in range(1, PIXELS):
+    var v = values.load[width=4](0)
+    var i = 4
+    while i <= PIXELS - 4:
+        v = min(v, values.load[width=4](i))
+        i += 4
+    var result = min(min(v[0], v[1]), min(v[2], v[3]))
+    while i < PIXELS:
         result = min(result, values[unsafe_offset=i])
+        i += 1
     return result
 
 
+@inline(.always)
 def bilinear[SIZE: Int = 192](values: F64Ptr, x: Float64, y: Float64, nearest: Bool, outside: Float64) -> Float64:
     comptime N = SIZE
+    comptime N_F = Float64(N - 1)
     var xx = x
     var yy = y
     if nearest:
-        xx = max(0.0, min(Float64(N - 1), xx))
-        yy = max(0.0, min(Float64(N - 1), yy))
-    elif xx < 0 or yy < 0 or xx > Float64(N - 1) or yy > Float64(N - 1):
+        xx = max(0.0, min(N_F, xx))
+        yy = max(0.0, min(N_F, yy))
+    elif xx < 0.0 or yy < 0.0 or xx > N_F or yy > N_F:
         return outside
     var ix = Int(floor(xx))
     var iy = Int(floor(yy))
@@ -76,13 +138,18 @@ def bilinear[SIZE: Int = 192](values: F64Ptr, x: Float64, y: Float64, nearest: B
     var iy1 = min(iy + 1, N - 1)
     var fx = xx - Float64(ix)
     var fy = yy - Float64(iy)
-    var result = values[unsafe_offset=iy * N + ix] * (1.0 - fy) * (1.0 - fx)
-    result += values[unsafe_offset=iy * N + ix1] * (1.0 - fy) * fx
-    result += values[unsafe_offset=iy1 * N + ix] * fy * (1.0 - fx)
-    result += values[unsafe_offset=iy1 * N + ix1] * fy * fx
+    var rx = 1.0 - fx
+    var ry = 1.0 - fy
+    var row0 = iy * N
+    var row1 = iy1 * N
+    var result = values[unsafe_offset=row0 + ix] * ry * rx
+    result += values[unsafe_offset=row0 + ix1] * ry * fx
+    result += values[unsafe_offset=row1 + ix] * fy * rx
+    result += values[unsafe_offset=row1 + ix1] * fy * fx
     return result
 
 
+@inline(.always)
 def motion_sample[SIZE: Int = 192](velocity: F64Ptr, x: Float64, y: Float64, velocity32: Bool) -> Float64:
     var value = bilinear[SIZE](velocity, x, y, True, 0)
     # scipy.ndimage.map_coordinates preserves the source array's dtype.
@@ -91,50 +158,107 @@ def motion_sample[SIZE: Int = 192](velocity: F64Ptr, x: Float64, y: Float64, vel
     return value
 
 
+@inline(.always)
+def bilinear_pair_nearest[SIZE: Int = 192](
+    vx_arr: F64Ptr, vy_arr: F64Ptr, x: Float64, y: Float64
+) -> Tuple[Float64, Float64]:
+    comptime N = SIZE
+    comptime N_F = Float64(N - 1)
+    var xx = max(0.0, min(N_F, x))
+    var yy = max(0.0, min(N_F, y))
+    var ix = Int(floor(xx))
+    var iy = Int(floor(yy))
+    var ix1 = min(ix + 1, N - 1)
+    var iy1 = min(iy + 1, N - 1)
+    var fx = xx - Float64(ix)
+    var fy = yy - Float64(iy)
+    var rx = 1.0 - fx
+    var ry = 1.0 - fy
+    var w00 = ry * rx
+    var w01 = ry * fx
+    var w10 = fy * rx
+    var w11 = fy * fx
+    var i00 = iy * N + ix
+    var i01 = iy * N + ix1
+    var i10 = iy1 * N + ix
+    var i11 = iy1 * N + ix1
+    var rx_val = vx_arr[unsafe_offset=i00] * w00 + vx_arr[unsafe_offset=i01] * w01 + vx_arr[unsafe_offset=i10] * w10 + vx_arr[unsafe_offset=i11] * w11
+    var ry_val = vy_arr[unsafe_offset=i00] * w00 + vy_arr[unsafe_offset=i01] * w01 + vy_arr[unsafe_offset=i10] * w10 + vy_arr[unsafe_offset=i11] * w11
+    return rx_val, ry_val
+
+
 def align[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, steps: Int, output: F64Ptr, velocity32: Bool = False):
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE
     var low = minimum[SIZE](source)
-    for i in range(PIXELS):
-        var x = Float64(i % N)
-        var y = Float64(i // N)
-        var dx = 0.0
-        var dy = 0.0
-        var vx = velocity[unsafe_offset=i]
-        var vy = velocity[unsafe_offset=PIXELS + i]
-        for step in range(steps):
-            var hx = x + (dx - vx / 2.0)
-            var hy = y + (dy - vy / 2.0)
-            vx = motion_sample[SIZE](velocity, hx, hy, velocity32)
-            vy = motion_sample[SIZE](velocity + PIXELS, hx, hy, velocity32)
-            dx -= vx
-            dy -= vy
-            vx = motion_sample[SIZE](velocity, x + dx, y + dy, velocity32)
-            vy = motion_sample[SIZE](velocity + PIXELS, x + dx, y + dy, velocity32)
-        output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, low)
+    var vel_y = velocity + PIXELS
+    for iy in range(N):
+        var y = Float64(iy)
+        var row = iy * N
+        for ix in range(N):
+            var i = row + ix
+            var x = Float64(ix)
+            var dx = 0.0
+            var dy = 0.0
+            var vx = velocity[unsafe_offset=i]
+            var vy = vel_y[unsafe_offset=i]
+            for _ in range(steps):
+                var hx = x + (dx - vx * 0.5)
+                var hy = y + (dy - vy * 0.5)
+                vx, vy = bilinear_pair_nearest[SIZE](velocity, vel_y, hx, hy)
+                if velocity32:
+                    vx = Float64(Float32(vx))
+                    vy = Float64(Float32(vy))
+                dx -= vx
+                dy -= vy
+                vx, vy = bilinear_pair_nearest[SIZE](velocity, vel_y, x + dx, y + dy)
+                if velocity32:
+                    vx = Float64(Float32(vx))
+                    vy = Float64(Float32(vy))
+            output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, low)
 
 
 def advect[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, displacement: F64Ptr, first: Bool, output: F64Ptr):
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE
     var outside = nan[DType.float64]()
-    for i in range(PIXELS):
-        var x = Float64(i % N)
-        var y = Float64(i // N)
-        var dx = displacement[unsafe_offset=i]
-        var dy = displacement[unsafe_offset=PIXELS + i]
-        var vx = velocity[unsafe_offset=i]
-        var vy = velocity[unsafe_offset=PIXELS + i]
-        if not first:
-            vx = bilinear[SIZE](velocity, x + dx, y + dy, True, 0)
-            vy = bilinear[SIZE](velocity + PIXELS, x + dx, y + dy, True, 0)
-        var hx = x + (dx - vx / 2.0)
-        var hy = y + (dy - vy / 2.0)
-        dx -= bilinear[SIZE](velocity, hx, hy, True, 0)
-        dy -= bilinear[SIZE](velocity + PIXELS, hx, hy, True, 0)
-        displacement[unsafe_offset=i] = dx
-        displacement[unsafe_offset=PIXELS + i] = dy
-        output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
+    var vel_y = velocity + PIXELS
+    var disp_y = displacement + PIXELS
+    if first:
+        for iy in range(N):
+            var y = Float64(iy)
+            var row = iy * N
+            for ix in range(N):
+                var i = row + ix
+                var x = Float64(ix)
+                var vx = velocity[unsafe_offset=i]
+                var vy = vel_y[unsafe_offset=i]
+                var hx = x - vx * 0.5
+                var hy = y - vy * 0.5
+                var dvx, dvy = bilinear_pair_nearest[SIZE](velocity, vel_y, hx, hy)
+                var dx = -dvx
+                var dy = -dvy
+                displacement[unsafe_offset=i] = dx
+                disp_y[unsafe_offset=i] = dy
+                output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
+    else:
+        for iy in range(N):
+            var y = Float64(iy)
+            var row = iy * N
+            for ix in range(N):
+                var i = row + ix
+                var x = Float64(ix)
+                var dx = displacement[unsafe_offset=i]
+                var dy = disp_y[unsafe_offset=i]
+                var vx, vy = bilinear_pair_nearest[SIZE](velocity, vel_y, x + dx, y + dy)
+                var hx = x + (dx - vx * 0.5)
+                var hy = y + (dy - vy * 0.5)
+                var dvx, dvy = bilinear_pair_nearest[SIZE](velocity, vel_y, hx, hy)
+                dx -= dvx
+                dy -= dvy
+                displacement[unsafe_offset=i] = dx
+                disp_y[unsafe_offset=i] = dy
+                output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
 
 
 def dilated_mask[SIZE: Int = 192](field: F64Ptr, output: F64Ptr, distance: IndexPtr, threshold: Float64 = 10.0, radius: Int = 4):
@@ -150,72 +274,195 @@ def dilated_mask[SIZE: Int = 192](field: F64Ptr, output: F64Ptr, distance: Index
         for i in range(PIXELS):
             output[unsafe_offset=i] = nan[DType.float64]()
         return
-    for y in range(N):
-        for x in range(N):
-            var i = y * N + x
-            var value = 100000
+    # Top row
+    var d0 = 0 if field[unsafe_offset=0] >= threshold else 100000
+    distance[unsafe_offset=0] = d0
+    for x in range(1, N):
+        d0 = 0 if field[unsafe_offset=x] >= threshold else d0 + 1
+        distance[unsafe_offset=x] = d0
+    # Remaining rows top-down
+    for y in range(1, N):
+        var row = y * N
+        var prev = row - N
+        var v = 0 if field[unsafe_offset=row] >= threshold else min(100000, distance[unsafe_offset=prev] + 1)
+        distance[unsafe_offset=row] = v
+        for x in range(1, N):
+            var i = row + x
             if field[unsafe_offset=i] >= threshold:
-                value = 0
-            if x > 0:
-                value = min(value, distance[unsafe_offset=i - 1] + 1)
-            if y > 0:
-                value = min(value, distance[unsafe_offset=i - N] + 1)
-            distance[unsafe_offset=i] = value
-    for yy in range(N):
+                v = 0
+            else:
+                v = min(v + 1, distance[unsafe_offset=prev + x] + 1)
+            distance[unsafe_offset=i] = v
+    # Bottom row + remaining rows bottom-up
+    comptime INV11 = 1.0 / 11.0
+    var base_r = radius + 11
+    var last_row = (N - 1) * N
+    var v_last = distance[unsafe_offset=last_row + N - 1]
+    output[unsafe_offset=last_row + N - 1] = Float64(max(0, min(11, base_r - v_last))) * INV11
+    for xx in range(1, N):
+        var x = N - 1 - xx
+        var i = last_row + x
+        v_last = min(distance[unsafe_offset=i], v_last + 1)
+        distance[unsafe_offset=i] = v_last
+        output[unsafe_offset=i] = Float64(max(0, min(11, base_r - v_last))) * INV11
+    for yy in range(1, N):
         var y = N - 1 - yy
-        for xx in range(N):
+        var row = y * N
+        var next = row + N
+        var i_end = row + N - 1
+        var v = min(distance[unsafe_offset=i_end], distance[unsafe_offset=next + N - 1] + 1)
+        distance[unsafe_offset=i_end] = v
+        output[unsafe_offset=i_end] = Float64(max(0, min(11, base_r - v))) * INV11
+        for xx in range(1, N):
             var x = N - 1 - xx
-            var i = y * N + x
-            var value = distance[unsafe_offset=i]
-            if x + 1 < N:
-                value = min(value, distance[unsafe_offset=i + 1] + 1)
-            if y + 1 < N:
-                value = min(value, distance[unsafe_offset=i + N] + 1)
-            distance[unsafe_offset=i] = value
-            output[unsafe_offset=i] = Float64(max(0, min(11, radius + 11 - value))) / 11.0
+            var i = row + x
+            v = min(distance[unsafe_offset=i], min(v + 1, distance[unsafe_offset=next + x] + 1))
+            distance[unsafe_offset=i] = v
+            output[unsafe_offset=i] = Float64(max(0, min(11, base_r - v))) * INV11
+
+
+@inline(.always)
+def float64_to_sortable_u64(v: Float64) -> UInt64:
+    var bits = bitcast[DType.uint64](v)
+    var mask = UInt64(0xffffffffffffffff) if (bits >> 63) != 0 else UInt64(0x8000000000000000)
+    return bits ^ mask
+
+
+def radix_sort_pairs(
+    keys0: U64Ptr, keys1: U64Ptr, idx0: I32Ptr, idx1: I32Ptr, count: Int
+) -> Bool:
+    """Sort (UInt64 key, Int32 index) in ascending key order.
+    Returns True if final sorted arrays are in (keys1, idx1), False if in (keys0, idx0).
+    Uses 4-pass 8-bit LSB radix sort on the top 32 bits (skipping constant bytes)
+    followed by an exact 64-bit insertion-sort fixup.
+    """
+    if count <= 1:
+        return False
+    var in_alt = False
+    var hist = List[Int32](length=256, fill=0)
+    var hp = hist.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    for byte_idx in range(4, 8):
+        var shift = UInt64(byte_idx * 8)
+        var sk = keys1 if in_alt else keys0
+        var dk = keys0 if in_alt else keys1
+        var si = idx1 if in_alt else idx0
+        var di = idx0 if in_alt else idx1
+        for b in range(256):
+            hp[unsafe_offset=b] = 0
+        for i in range(count):
+            var bucket = Int((sk[unsafe_offset=i] >> shift) & 0xFF)
+            hp[unsafe_offset=bucket] += 1
+        var first_bucket = Int((sk[unsafe_offset=0] >> shift) & 0xFF)
+        if Int(hp[unsafe_offset=first_bucket]) == count:
+            continue
+        var total = Int32(0)
+        for b in range(256):
+            var c = hp[unsafe_offset=b]
+            hp[unsafe_offset=b] = total
+            total += c
+        for i in range(count):
+            var k = sk[unsafe_offset=i]
+            var bucket = Int((k >> shift) & 0xFF)
+            var pos = Int(hp[unsafe_offset=bucket])
+            hp[unsafe_offset=bucket] = Int32(pos + 1)
+            dk[unsafe_offset=pos] = k
+            di[unsafe_offset=pos] = si[unsafe_offset=i]
+        in_alt = not in_alt
+    var fk = keys1 if in_alt else keys0
+    var fi = idx1 if in_alt else idx0
+    for i in range(1, count):
+        var k = fk[unsafe_offset=i]
+        if k < fk[unsafe_offset=i - 1]:
+            var ix = fi[unsafe_offset=i]
+            var j = i - 1
+            while j >= 0 and fk[unsafe_offset=j] > k:
+                fk[unsafe_offset=j + 1] = fk[unsafe_offset=j]
+                fi[unsafe_offset=j + 1] = fi[unsafe_offset=j]
+                j -= 1
+            fk[unsafe_offset=j + 1] = k
+            fi[unsafe_offset=j + 1] = ix
+    _ = hist
+    return in_alt
 
 
 def sort_indices(values: F64Ptr, order: IndexPtr, left: Int, right: Int):
-    var lo = left
-    var hi = right
-    var pivot = values[unsafe_offset=order[unsafe_offset=(left + right) // 2]]
-    while lo <= hi:
-        while values[unsafe_offset=order[unsafe_offset=lo]] < pivot:
-            lo += 1
-        while values[unsafe_offset=order[unsafe_offset=hi]] > pivot:
-            hi -= 1
-        if lo <= hi:
-            var temporary = order[unsafe_offset=lo]
-            order[unsafe_offset=lo] = order[unsafe_offset=hi]
-            order[unsafe_offset=hi] = temporary
-            lo += 1
-            hi -= 1
-    if left < hi:
-        sort_indices(values, order, left, hi)
-    if lo < right:
-        sort_indices(values, order, lo, right)
+    var count = right - left + 1
+    if count <= 1:
+        return
+    var keys0 = List[UInt64](length=count, fill=0)
+    var keys1 = List[UInt64](length=count, fill=0)
+    var idx0 = List[Int32](length=count, fill=0)
+    var idx1 = List[Int32](length=count, fill=0)
+    var k0 = keys0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var k1 = keys1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var i0 = idx0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var i1 = idx1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    for i in range(count):
+        var idx = order[unsafe_offset=left + i]
+        k0[unsafe_offset=i] = float64_to_sortable_u64(values[unsafe_offset=idx])
+        i0[unsafe_offset=i] = Int32(idx)
+    var in_alt = radix_sort_pairs(k0, k1, i0, i1, count)
+    var fi = i1 if in_alt else i0
+    for i in range(count):
+        order[unsafe_offset=left + i] = Int(fi[unsafe_offset=i])
+    _ = keys0
+    _ = keys1
+    _ = idx0
+    _ = idx1
 
 
-def probability_match[SIZE: Int = 192](field: F64Ptr, target_sorted: F64Ptr, order: IndexPtr, output: F64Ptr):
+def probability_match_fast[SIZE: Int = 192](
+    field: F64Ptr, target_sorted: F64Ptr, low: Float64, target_wet: Int,
+    keys0: U64Ptr, keys1: U64Ptr, idx0: I32Ptr, idx1: I32Ptr, output: F64Ptr,
+):
     comptime PIXELS = SIZE * SIZE
-    var low = minimum[SIZE](field)
     var target_min = target_sorted[unsafe_offset=0]
     var wet = 0
-    var target_wet = 0
     for i in range(PIXELS):
-        order[unsafe_offset=i] = i
-        wet += Int(field[unsafe_offset=i] > low)
-        target_wet += Int(target_sorted[unsafe_offset=i] > target_min)
+        var v = field[unsafe_offset=i]
+        if v > low:
+            keys0[unsafe_offset=wet] = float64_to_sortable_u64(v)
+            idx0[unsafe_offset=wet] = Int32(i)
+            wet += 1
+        else:
+            output[unsafe_offset=i] = target_min
     var cutoff = target_min
     if target_wet > wet:
         var rank = (1.0 - Float64(wet) / Float64(PIXELS)) * Float64(PIXELS - 1)
         var r = Int(floor(rank))
         var fraction = rank - Float64(r)
         cutoff = target_sorted[unsafe_offset=r] * (1.0 - fraction) + target_sorted[unsafe_offset=min(r + 1, PIXELS - 1)] * fraction
-    sort_indices(field, order, 0, PIXELS - 1)
-    for rank in range(PIXELS):
-        var i = order[unsafe_offset=rank]
+    var in_alt = radix_sort_pairs(keys0, keys1, idx0, idx1, wet)
+    var fi = idx1 if in_alt else idx0
+    var dry = PIXELS - wet
+    for r in range(wet):
+        var rank = dry + r
         var value = target_sorted[unsafe_offset=rank]
-        if value < cutoff or field[unsafe_offset=i] == low:
+        if value < cutoff:
             value = target_min
-        output[unsafe_offset=i] = value
+        output[unsafe_offset=Int(fi[unsafe_offset=r])] = value
+
+
+def probability_match[SIZE: Int = 192](field: F64Ptr, target_sorted: F64Ptr, order: IndexPtr, output: F64Ptr):
+    comptime PIXELS = SIZE * SIZE
+    var low = minimum[SIZE](field)
+    var target_min = target_sorted[unsafe_offset=0]
+    var target_wet = 0
+    for i in range(PIXELS):
+        target_wet += Int(target_sorted[unsafe_offset=i] > target_min)
+    var keys0 = List[UInt64](length=PIXELS, fill=0)
+    var keys1 = List[UInt64](length=PIXELS, fill=0)
+    var idx0 = List[Int32](length=PIXELS, fill=0)
+    var idx1 = List[Int32](length=PIXELS, fill=0)
+    probability_match_fast[SIZE](
+        field, target_sorted, low, target_wet,
+        keys0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        keys1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        idx0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        idx1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        output,
+    )
+    _ = keys0
+    _ = keys1
+    _ = idx0
+    _ = idx1

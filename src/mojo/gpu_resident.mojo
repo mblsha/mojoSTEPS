@@ -12,7 +12,7 @@ from native_config import TIMESTEP, PRECIP_THR, MAX_MEMBERS, MAX_LEADS, MERGE_PA
 from std.ffi import external_call
 from std.runtime import initialize_runtime
 from std.math import isfinite, pow
-from std.memory import Pointer
+from std.memory import Pointer, alloc
 from max.algorithm import parallelize
 from max.gpu.host import DeviceBuffer, DeviceContext
 from native_fft import N, PIXELS, F64Ptr, data
@@ -21,14 +21,21 @@ from native_rng import MT19937
 from gpu_rng import generate_normals, initialize_random
 from gpu_model import GpuModel
 from gpu_core import steps_forecast_native, steps_forecast_gpu, steps_gpu_model_probe
-from gpu_noise import GpuNoise, F32Ptr, normalize_cascades, apply_filters, release_buffer
-from gpu_fft import fft_axis
+from gpu_noise import (
+    GpuNoise, F32Ptr, normalize_cascades, normalize_cascades_paired, cascade_stats_paired,
+    apply_filters, apply_filters_paired, apply_filters_paired_members,
+    apply_filters_paired_members_3x, release_buffer,
+)
+from gpu_fft import fft_axis, enqueue_fft_2d
 from gpu_profile import StageTimer
 
 from gpu_fields import (
     PARAM_TARGET, PARAM_DIRECTION, PARAM_VELOCITY, PARAM_EPS,
-    initialize_members, evolve, field_minimum, apply_mask, count_dry,
-    local_sort, merge_sort, merge_sorted_tiles, cdf_match, prepare_cdf, apply_cdf, mask_rows, mask_columns, perturb, advection,
+    initialize_members, evolve, evolve_paired, field_minimum, field_minimum_zero_dry, apply_mask, count_dry,
+    local_sort, merge_sort, merge_sorted_tiles, cdf_match, prepare_cdf, apply_cdf,
+    radix_init, radix_hist, radix_scan_tiles, radix_scatter, radix_fixup_ties, apply_cdf_radix,
+    apply_mask_radix_init, apply_mask_radix_init_dry, perturb_scaled, advection_fused,
+    mask_rows, mask_columns, perturb, advection,
 )
 
 
@@ -65,6 +72,84 @@ def pack(mut host: List[Float32], source: F64Ptr, count: Int):
         host.append(Float32(source[unsafe_offset=i] - Float64(hi)))
 
 
+def pack_slice(dst: F32Ptr, source: F64Ptr, count: Int):
+    for i in range(count):
+        var v = source[unsafe_offset=i]
+        var hi = Float32(v)
+        dst[unsafe_offset=2 * i] = hi
+        dst[unsafe_offset=2 * i + 1] = Float32(v - Float64(hi))
+
+
+struct GpuResidentWorkspace[SIZE: Int](Movable):
+    comptime N = Self.SIZE
+    comptime PIXELS = Self.SIZE * Self.SIZE
+    comptime PARAM_EPS = 60 + 10 * Self.PIXELS
+    var gpu: GpuNoise[Self.SIZE]
+    var gpu_model: Optional[GpuModel[Self.SIZE]]
+    var initial_gpu: DeviceBuffer[DType.float32]
+    var params_gpu: DeviceBuffer[DType.float32]
+    var rng_state_gpu: DeviceBuffer[DType.uint32]
+    var motion_state_gpu: DeviceBuffer[DType.uint32]
+    var rng_position_gpu: DeviceBuffer[DType.int32]
+    var state: DeviceBuffer[DType.float32]
+    var field: DeviceBuffer[DType.float32]
+    var matched: DeviceBuffer[DType.float32]
+    var mask: DeviceBuffer[DType.float32]
+    var distance: DeviceBuffer[DType.int32]
+    var displacement: DeviceBuffer[DType.float32]
+    var cascade_stats: DeviceBuffer[DType.float32]
+    var lows: DeviceBuffer[DType.float32]
+    var dry: DeviceBuffer[DType.int32]
+    var cutoffs: DeviceBuffer[DType.float32]
+    var keys0: DeviceBuffer[DType.uint32]
+    var keys1: DeviceBuffer[DType.uint32]
+    var tile_hist: DeviceBuffer[DType.uint32]
+    var indices0: DeviceBuffer[DType.int32]
+    var indices1: DeviceBuffer[DType.int32]
+    var readback: CachedResult
+    var host_filters: List[Float32]
+    var host_params: List[Float32]
+    var host_initial: List[Float32]
+
+    def __init__(
+        out self, members: Int, leads: Int, workers: Int,
+        gpu_rng: Bool,
+    ) raises:
+        var dummy = F64Ptr.unsafe_dangling()
+        self.gpu = GpuNoise[Self.SIZE](dummy, dummy, members, workers, False, not gpu_rng)
+        self.gpu_model = Optional[GpuModel[Self.SIZE]]()
+        self.initial_gpu = self.gpu.context.enqueue_create_buffer[DType.float32](2 * (2 * LEVELS + 1) * Self.PIXELS)
+        self.params_gpu = self.gpu.context.enqueue_create_buffer[DType.float32](Self.PARAM_EPS + 4 * members)
+        self.rng_state_gpu = self.gpu.context.enqueue_create_buffer[DType.uint32](members * 624)
+        self.motion_state_gpu = self.gpu.context.enqueue_create_buffer[DType.uint32](624)
+        self.rng_position_gpu = self.gpu.context.enqueue_create_buffer[DType.int32](members)
+        self.state = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * 2 * LEVELS * Self.PIXELS)
+        self.field = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * Self.PIXELS)
+        self.matched = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * Self.PIXELS)
+        self.mask = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * Self.PIXELS)
+        self.distance = self.gpu.context.enqueue_create_buffer[DType.int32](members * Self.PIXELS)
+        self.displacement = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members * Self.PIXELS)
+        self.cascade_stats = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members * LEVELS)
+        self.lows = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members)
+        self.dry = self.gpu.context.enqueue_create_buffer[DType.int32](members)
+        self.cutoffs = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members)
+        self.keys0 = self.gpu.context.enqueue_create_buffer[DType.uint32](members * Self.PIXELS)
+        self.keys1 = self.gpu.context.enqueue_create_buffer[DType.uint32](members * Self.PIXELS)
+        self.tile_hist = self.gpu.context.enqueue_create_buffer[DType.uint32](members * (Self.PIXELS // 1024) * 256)
+        self.indices0 = self.gpu.context.enqueue_create_buffer[DType.int32](members * Self.PIXELS)
+        self.indices1 = self.gpu.context.enqueue_create_buffer[DType.int32](members * Self.PIXELS)
+        self.readback = CachedResult(self.gpu.context, 2 * members * leads * Self.PIXELS)
+        self.host_filters = List[Float32](length=2 * LEVELS * Self.PIXELS, fill=0)
+        self.host_params = List[Float32](length=Self.PARAM_EPS + 4 * members, fill=0)
+        self.host_initial = List[Float32](length=2 * (2 * LEVELS + 1) * Self.PIXELS, fill=0)
+
+
+def destroy_gpu_workspace[SIZE: Int](raw: Pointer[NoneType, MutUntrackedOrigin]):
+    var p = raw.unsafe_bitcast[Optional[GpuResidentWorkspace[SIZE]]]()
+    p[] = None
+    p.unsafe_free()
+
+
 @export
 def steps_resident_model_probe(input: F64Ptr, velocity: F64Ptr, output: F64Ptr, velocity_float32: Int32) abi("C"):
     steps_gpu_model_probe(input, velocity, output, velocity_float32)
@@ -73,8 +158,9 @@ def steps_resident_model_probe(input: F64Ptr, velocity: F64Ptr, output: F64Ptr, 
 def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEED: Bool = False](input: F64Ptr, velocity: F64Ptr, output: F64Ptr, members: Int, leads: Int, seed: UInt32, workers: Int, velocity_float32: Int32, options: RuntimeOptions = RuntimeOptions()) -> Int32:
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE
+    comptime FREQUENCIES = SIZE * (SIZE // 2 + 1)
     comptime PARAM_EPS = 60 + 10 * PIXELS
-    comptime MERGE_PASSES = merge_passes(PIXELS)
+    comptime FLAGS = (Int(GPU_RNG) << 0) | (Int(GPU_MODEL) << 1) | (Int(GPU_SEED) << 2)
     if members < 1 or members > 4096 or leads < 1 or leads > 288 or workers < 1 or velocity_float32 < 0 or velocity_float32 > 1:
         return 1
     var echoes = 0
@@ -90,100 +176,132 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
     try:
         initialize_runtime()
         var timer = StageTimer()
+        var raw_ws = external_call["mojosteps_gpu_cache_get", Optional[Pointer[NoneType, MutUntrackedOrigin]]](Int32(SIZE), Int32(members), Int32(leads), Int32(FLAGS))
+        var ws_ptr: Pointer[Optional[GpuResidentWorkspace[SIZE]], MutUntrackedOrigin]
+        if not raw_ws:
+            ws_ptr = alloc[Optional[GpuResidentWorkspace[SIZE]]](1)
+            ws_ptr.unsafe_write(Optional(GpuResidentWorkspace[SIZE](members, leads, workers, GPU_RNG)))
+            external_call["mojosteps_gpu_cache_set", NoneType](
+                Int32(SIZE), Int32(members), Int32(leads), Int32(FLAGS),
+                ws_ptr.unsafe_bitcast[NoneType](),
+                destroy_gpu_workspace[SIZE],
+            )
+        else:
+            ws_ptr = raw_ws.value().unsafe_bitcast[Optional[GpuResidentWorkspace[SIZE]]]()
+        ref ws = ws_ptr[].value()
+        ref gpu = ws.gpu
+
         var model = Optional[Model[SIZE]]()
-        var noise_filter = input
-        var weights = input
+        var rngs = List[MT19937]()
+        var rng_state = List[UInt32]()
+        var rng_position = List[Int32]()
         if not GPU_MODEL:
-            model = Optional[Model[SIZE]](Model[SIZE](input, velocity, velocity_float32 != 0))
-            noise_filter = data(model.value().noise_filter)
-            weights = data(model.value().weights)
+            model = Optional[Model[SIZE]](Model[SIZE](input, velocity, velocity_float32 != 0, workers))
             for i in range(LEVELS):
                 if not isfinite(model.value().deviations[i]) or model.value().deviations[i] <= 0:
                     return 2
             for i in range(3 * LEVELS):
                 if not isfinite(model.value().coefficients[i]):
                     return 2
-        var gpu = GpuNoise[SIZE](noise_filter, weights, members, workers, not GPU_MODEL)
-        var rngs = List[MT19937]()
-        var params = List[Float32]()
-        if not GPU_MODEL:
-            pack(params, data(model.value().means), LEVELS)
-            pack(params, data(model.value().deviations), LEVELS)
-            pack(params, data(model.value().coefficients), 3 * LEVELS)
-            pack(params, data(model.value().target), PIXELS)
-            pack(params, data(model.value().direction), 2 * PIXELS)
-            pack(params, velocity, 2 * PIXELS)
-        var rng_state = List[UInt32]()
-        var rng_position = List[Int32]()
-        if GPU_MODEL and not GPU_SEED:
-            params = List[Float32](length=PARAM_EPS, fill=0)
+            var cf_ptr = data(model.value().combined_filters)
+            var hf_ptr = ws.host_filters.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            def pack_filter_level(level: Int) {imm}:
+                var src_base = level * FREQUENCIES
+                var dst_base = level * PIXELS
+                for y in range(N):
+                    var sy_neg = (N - y) % N
+                    for x in range(N):
+                        var sy = y
+                        var sx = x
+                        if x > N // 2:
+                            sy = sy_neg
+                            sx = N - x
+                        var value = cf_ptr[unsafe_offset=src_base + sy * (N // 2 + 1) + sx]
+                        var high = Float32(value)
+                        var index = 2 * (dst_base + y * N + x)
+                        hf_ptr[unsafe_offset=index] = high
+                        hf_ptr[unsafe_offset=index + 1] = Float32(value - Float64(high))
+            parallelize(pack_filter_level, LEVELS, min(workers, LEVELS))
+            gpu.filters.enqueue_copy_from(ws.host_filters)
+
+            var hp = ws.host_params.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            pack_slice(hp, data(model.value().means), LEVELS)
+            pack_slice(hp + 12, data(model.value().deviations), LEVELS)
+            pack_slice(hp + 24, data(model.value().coefficients), 3 * LEVELS)
+            var target_ptr = data(model.value().target)
+            var dir_ptr = data(model.value().direction)
+            var init_ptr = data(model.value().initial)
+            var hi_ptr = ws.host_initial.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            def pack_arrays(task: Int) {imm}:
+                if task == 0:
+                    pack_slice(hp + 60, target_ptr, PIXELS)
+                elif task == 1:
+                    pack_slice(hp + 60 + 2 * PIXELS, dir_ptr, 2 * PIXELS)
+                elif task == 2:
+                    pack_slice(hp + 60 + 6 * PIXELS, velocity, 2 * PIXELS)
+                elif task < 3 + 2 * LEVELS:
+                    var lvl = task - 3
+                    pack_slice(hi_ptr + 2 * lvl * PIXELS, init_ptr + lvl * PIXELS, PIXELS)
+                else:
+                    pack_slice(hi_ptr + 2 * 2 * LEVELS * PIXELS, input + 2 * PIXELS, PIXELS)
+            parallelize(pack_arrays, 4 + 2 * LEVELS, min(workers, 4 + 2 * LEVELS))
+            ws.initial_gpu.enqueue_copy_from(ws.host_initial)
+
         if not GPU_SEED:
+            var hp = ws.host_params.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             var next_seed = seed
             for m in range(members):
                 var rng = MT19937(next_seed)
                 next_seed = rng.below(UInt32(1000000000))
                 var motion = MT19937(next_seed)
                 next_seed = motion.below(UInt32(1000000000))
-                var eps = List[Float64]()
-                eps.append(motion.laplace())
-                eps.append(motion.laplace())
-                pack(params, data(eps), 2)
-                _ = eps
+                var e0 = motion.laplace()
+                var e1 = motion.laplace()
+                var h0 = Float32(e0)
+                var h1 = Float32(e1)
+                hp[unsafe_offset=PARAM_EPS + 4 * m] = h0
+                hp[unsafe_offset=PARAM_EPS + 4 * m + 1] = Float32(e0 - Float64(h0))
+                hp[unsafe_offset=PARAM_EPS + 4 * m + 2] = h1
+                hp[unsafe_offset=PARAM_EPS + 4 * m + 3] = Float32(e1 - Float64(h1))
                 for i in range(624):
                     rng_state.append(rng.state[i])
                 rng_position.append(Int32(rng.position))
                 rngs.append(rng^)
-        var initial = List[Float32]()
-        if not GPU_MODEL:
-            pack(initial, data(model.value().initial), 2 * LEVELS * PIXELS)
-            pack(initial, input + 2 * PIXELS, PIXELS)
-        var initial_gpu = gpu.context.enqueue_create_buffer[DType.float32](2 * (2 * LEVELS + 1) * PIXELS)
-        if not GPU_MODEL:
-            initial_gpu.enqueue_copy_from(initial)
-        var params_gpu = gpu.context.enqueue_create_buffer[DType.float32](PARAM_EPS + 4 * members)
+
         if not GPU_MODEL or not GPU_SEED:
-            params_gpu.enqueue_copy_from(params)
-        var gpu_model = Optional[GpuModel[SIZE]]()
+            ws.params_gpu.enqueue_copy_from(ws.host_params)
+
         if GPU_MODEL:
-            gpu_model = Optional[GpuModel[SIZE]](GpuModel[SIZE](gpu, input, velocity, initial_gpu, params_gpu, velocity_float32))
-            if not gpu_model.value().valid:
+            if not ws.gpu_model:
+                ws.gpu_model = Optional[GpuModel[SIZE]](GpuModel[SIZE](gpu, input, velocity, ws.initial_gpu, ws.params_gpu, velocity_float32))
+            else:
+                ws.gpu_model.value().fit_existing(gpu.context, gpu.forward_twiddles, gpu.inverse_twiddles, gpu.filters, input, velocity, ws.initial_gpu, ws.params_gpu, velocity_float32)
+            if not ws.gpu_model.value().valid:
                 return 2
-        var rng_state_gpu = gpu.context.enqueue_create_buffer[DType.uint32](members * 624)
-        var motion_state_gpu = gpu.context.enqueue_create_buffer[DType.uint32](624)
-        var rng_position_gpu = gpu.context.enqueue_create_buffer[DType.int32](members)
+
         if GPU_SEED:
-            gpu.context.enqueue_function[initialize_random[SIZE]](rng_state_gpu, motion_state_gpu, rng_position_gpu, params_gpu, seed, Int32(members), grid_dim=1, block_dim=1)
+            gpu.context.enqueue_function[initialize_random[SIZE]](ws.rng_state_gpu, ws.motion_state_gpu, ws.rng_position_gpu, ws.params_gpu, seed, Int32(members), grid_dim=1, block_dim=1)
         else:
-            rng_state_gpu.enqueue_copy_from(rng_state)
-            rng_position_gpu.enqueue_copy_from(rng_position)
-        var state = gpu.context.enqueue_create_buffer[DType.float32](2 * members * 2 * LEVELS * PIXELS)
-        var field = gpu.context.enqueue_create_buffer[DType.float32](2 * members * PIXELS)
-        var matched = gpu.context.enqueue_create_buffer[DType.float32](2 * members * PIXELS)
-        var mask = gpu.context.enqueue_create_buffer[DType.float32](2 * members * PIXELS)
-        var distance = gpu.context.enqueue_create_buffer[DType.int32](members * PIXELS)
-        var displacement = gpu.context.enqueue_create_buffer[DType.float32](4 * members * PIXELS)
-        var perturbed = gpu.context.enqueue_create_buffer[DType.float32](4 * members * PIXELS)
-        var lows = gpu.context.enqueue_create_buffer[DType.float32](2 * members)
-        var dry = gpu.context.enqueue_create_buffer[DType.int32](members)
-        var cutoffs = gpu.context.enqueue_create_buffer[DType.float32](2 * members)
-        var keys0 = gpu.context.enqueue_create_buffer[DType.float32](2 * members * PIXELS)
-        var keys1 = gpu.context.enqueue_create_buffer[DType.float32](2 * members * PIXELS)
-        var indices0 = gpu.context.enqueue_create_buffer[DType.int32](members * PIXELS)
-        var indices1 = gpu.context.enqueue_create_buffer[DType.int32](members * PIXELS)
-        var readback = CachedResult(gpu.context, 2 * members * leads * PIXELS)
-        var cached = readback.pointer
-        gpu.context.enqueue_function[initialize_members[SIZE]](initial_gpu, state, field, displacement, Int32(members), grid_dim=(members * 2 * LEVELS * PIXELS + 255) // 256, block_dim=256)
-        gpu.context.enqueue_function[mask_rows[SIZE]](field, distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * N // 64, block_dim=64)
-        gpu.context.enqueue_function[mask_columns[SIZE]](distance, mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
+            ws.rng_state_gpu.enqueue_copy_from(rng_state)
+            ws.rng_position_gpu.enqueue_copy_from(rng_position)
+
+        var cached = ws.readback.pointer
+        gpu.context.enqueue_function[initialize_members[SIZE]](ws.initial_gpu, ws.state, ws.field, ws.displacement, Int32(members), grid_dim=(members * 2 * LEVELS * PIXELS + 255) // 256, block_dim=256)
+        gpu.context.enqueue_function[mask_rows[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * N // 64, block_dim=64)
+        gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
         var rp = rngs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var host_input = gpu.host_input.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var total = members * PIXELS
+        var inv_vel_scale = 1.0 / options.velocity_scale()
         timer.mark(gpu.context, 0)
+        var paired_fwd = GPU_RNG and (members % 2 == 0)
         for lead in range(leads):
             if GPU_RNG:
-                gpu.context.enqueue_function[generate_normals[SIZE]](rng_state_gpu, rng_position_gpu, gpu.input, grid_dim=members, block_dim=256)
+                if paired_fwd:
+                    gpu.context.enqueue_function[generate_normals[SIZE, True]](ws.rng_state_gpu, ws.rng_position_gpu, gpu.input, grid_dim=members, block_dim=256)
+                else:
+                    gpu.context.enqueue_function[generate_normals[SIZE, False]](ws.rng_state_gpu, ws.rng_position_gpu, gpu.input, grid_dim=members, block_dim=256)
             else:
-                # Synchronize before overwriting the previous upload's host storage.
                 gpu.context.synchronize()
                 def white(m: Int) {imm}:
                     for p in range(PIXELS):
@@ -197,60 +315,73 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
                 parallelize(white, members, min(workers, members))
                 gpu.input.enqueue_copy_from(gpu.host_input)
             timer.mark(gpu.context, 1)
-            gpu.context.enqueue_function[fft_axis[SIZE]](gpu.input, gpu.noise_row, gpu.forward_twiddles, grid_dim=members * N, block_dim=N)
-            gpu.context.enqueue_function[fft_axis[SIZE]](gpu.noise_row, gpu.spectrum, gpu.forward_twiddles, grid_dim=members * N, block_dim=N)
+            if paired_fwd:
+                enqueue_fft_2d[SIZE, False](gpu.context, gpu.input, gpu.noise_row, gpu.spectrum, gpu.forward_twiddles, members // 2)
+            else:
+                enqueue_fft_2d[SIZE, False](gpu.context, gpu.input, gpu.noise_row, gpu.spectrum, gpu.forward_twiddles, members)
             timer.mark(gpu.context, 2)
-            gpu.context.enqueue_function[apply_filters[SIZE]](gpu.spectrum, gpu.filters, gpu.frequency, Int32(total * LEVELS), grid_dim=(total * LEVELS + 255) // 256, block_dim=256)
+            comptime PAIRS = LEVELS // 2
+            if paired_fwd:
+                gpu.context.enqueue_function[apply_filters_paired_members_3x[SIZE]](gpu.spectrum, gpu.filters, gpu.frequency, Int32(total), grid_dim=(total + 255) // 256, block_dim=256)
+            else:
+                gpu.context.enqueue_function[apply_filters_paired[SIZE]](gpu.spectrum, gpu.filters, gpu.frequency, Int32(total * PAIRS), grid_dim=(total * PAIRS + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 3)
-            gpu.context.enqueue_function[fft_axis[SIZE]](gpu.frequency, gpu.cascade_row, gpu.inverse_twiddles, grid_dim=members * LEVELS * N, block_dim=N)
-            gpu.context.enqueue_function[fft_axis[SIZE]](gpu.cascade_row, gpu.cascades, gpu.inverse_twiddles, grid_dim=members * LEVELS * N, block_dim=N)
+            enqueue_fft_2d[SIZE, True](gpu.context, gpu.frequency, gpu.cascade_row, gpu.cascades, gpu.inverse_twiddles, members * PAIRS)
             timer.mark(gpu.context, 4)
-            gpu.context.enqueue_function[normalize_cascades[SIZE]](gpu.cascades, gpu.normalized, grid_dim=members * LEVELS, block_dim=256)
+            gpu.context.enqueue_function[cascade_stats_paired[SIZE]](gpu.cascades, ws.cascade_stats, grid_dim=members * LEVELS, block_dim=256)
             timer.mark(gpu.context, 5)
-            gpu.context.enqueue_function[evolve[SIZE]](state, gpu.normalized, params_gpu, field, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
-            gpu.context.enqueue_function[field_minimum[SIZE]](field, lows, grid_dim=members, block_dim=256)
-            gpu.context.enqueue_function[apply_mask[SIZE]](field, mask, lows, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
-            gpu.context.enqueue_function[count_dry[SIZE]](field, lows, dry, grid_dim=members, block_dim=256)
+            gpu.context.enqueue_function[evolve_paired[SIZE]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[field_minimum_zero_dry[SIZE]](ws.field, ws.lows, ws.dry, grid_dim=members, block_dim=256)
+            gpu.context.enqueue_function[apply_mask_radix_init_dry[SIZE]](ws.field, ws.mask, ws.lows, ws.dry, ws.keys0, ws.indices0, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 6)
-            gpu.context.enqueue_function[local_sort[SIZE]](field, keys0, indices0, grid_dim=total // 1024, block_dim=256)
-            # An even pass count leaves the result in keys0.
-            comptime for stage in range(MERGE_PASSES):
-                if stage % 2 == 0:
-                    gpu.context.enqueue_function[merge_sorted_tiles[SIZE]](keys0, indices0, keys1, indices1, Int32(1024 << stage), Int32(total), grid_dim=total // 1024, block_dim=256)
+            comptime for rpass in range(4):
+                comptime shift = UInt32(rpass * 8)
+                comptime if rpass % 2 == 0:
+                    gpu.context.enqueue_function[radix_hist[SIZE]](ws.keys0, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+                    gpu.context.enqueue_function[radix_scan_tiles[SIZE]](ws.tile_hist, grid_dim=members, block_dim=256)
+                    gpu.context.enqueue_function[radix_scatter[SIZE]](ws.keys0, ws.indices0, ws.keys1, ws.indices1, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
                 else:
-                    gpu.context.enqueue_function[merge_sorted_tiles[SIZE]](keys1, indices1, keys0, indices0, Int32(1024 << stage), Int32(total), grid_dim=total // 1024, block_dim=256)
+                    gpu.context.enqueue_function[radix_hist[SIZE]](ws.keys1, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+                    gpu.context.enqueue_function[radix_scan_tiles[SIZE]](ws.tile_hist, grid_dim=members, block_dim=256)
+                    gpu.context.enqueue_function[radix_scatter[SIZE]](ws.keys1, ws.indices1, ws.keys0, ws.indices0, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+            gpu.context.enqueue_function[radix_fixup_ties[SIZE]](ws.field, ws.keys0, ws.indices0, ws.lows, Int32(total), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 7)
-            gpu.context.enqueue_function[prepare_cdf[SIZE]](dry, params_gpu, cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
-            gpu.context.enqueue_function[apply_cdf[SIZE]](keys0, indices0, lows, params_gpu, cutoffs, matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[prepare_cdf[SIZE]](ws.dry, ws.params_gpu, ws.cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
+            gpu.context.enqueue_function[apply_cdf_radix[SIZE]](ws.field, ws.indices0, ws.lows, ws.params_gpu, ws.cutoffs, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 8)
-            gpu.context.enqueue_function[mask_rows[SIZE]](matched, distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * N // 64, block_dim=64)
-            gpu.context.enqueue_function[mask_columns[SIZE]](distance, mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
+            gpu.context.enqueue_function[mask_rows[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * N // 64, block_dim=64)
+            gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
             timer.mark(gpu.context, 9)
             var minutes = Float64(lead + 1) * options.timestep
-            var along = 10.88 * pow(minutes, 0.23) - 7.68
-            var across = 5.76 * pow(minutes, 0.31) - 2.72
+            var along = (10.88 * pow(minutes, 0.23) - 7.68) * inv_vel_scale
+            var across = (5.76 * pow(minutes, 0.31) - 2.72) * inv_vel_scale
             var ah = Float32(along)
             var ch = Float32(across)
-            gpu.context.enqueue_function[perturb[SIZE]](params_gpu, perturbed, ah, Float32(along - Float64(ah)), ch, Float32(across - Float64(ch)), Int32(members), Float32(options.velocity_scale()), Float32(options.velocity_scale() - Float64(Float32(options.velocity_scale()))), grid_dim=(total + 255) // 256, block_dim=256)
-            gpu.context.enqueue_function[advection[SIZE]](matched, perturbed, displacement, readback.buffer, Int32(lead), Int32(leads), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[advection_fused[SIZE]](ws.matched, ws.params_gpu, ws.displacement, ws.readback.buffer, ah, Float32(along - Float64(ah)), ch, Float32(across - Float64(ch)), Int32(lead), Int32(leads), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 10)
         gpu.context.synchronize()
         def unpack(m: Int) {imm}:
-            for p in range(leads * PIXELS):
-                var i = m * leads * PIXELS + p
+            var base = m * leads * PIXELS
+            var count = leads * PIXELS
+            var p = 0
+            while p <= count - 4:
+                var i = base + p
+                var a = cached.unsafe_load[width=8](2 * i)
+                var hi = SIMD[DType.float64, 4](Float64(a[0]), Float64(a[2]), Float64(a[4]), Float64(a[6]))
+                var lo = SIMD[DType.float64, 4](Float64(a[1]), Float64(a[3]), Float64(a[5]), Float64(a[7]))
+                output.unsafe_store[width=4](i, hi + lo)
+                p += 4
+            while p < count:
+                var i = base + p
                 output[unsafe_offset=i] = Float64(cached[unsafe_offset=2 * i]) + Float64(cached[unsafe_offset=2 * i + 1])
+                p += 1
         parallelize(unpack, members, min(members, workers))
         timer.mark(gpu.context, 11)
         timer.report()
-        _ = readback
-        _ = gpu_model
-        _ = gpu
         _ = model
         _ = rng_state
         _ = rng_position
         _ = rngs
-        _ = params
-        _ = initial
         return 0
     except error:
         print("GPU-resident forecast failed:", error)
