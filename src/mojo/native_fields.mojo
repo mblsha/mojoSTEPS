@@ -46,7 +46,7 @@ def sum_and_sumsq(values: F64Ptr, count: Int) -> Tuple[Float64, Float64]:
             s += v
             q += v * v
         return s, q
-    if count > 128:
+    if count > 2048:
         var half = count // 2
         half -= half % 8
         var s0, q0 = sum_and_sumsq(values, half)
@@ -225,6 +225,38 @@ def bilinear_pair_nearest[SIZE: Int = 192](
     var rx_val = vx_arr[unsafe_offset=i00] * w00 + vx_arr[unsafe_offset=i01] * w01 + vx_arr[unsafe_offset=i10] * w10 + vx_arr[unsafe_offset=i11] * w11
     var ry_val = vy_arr[unsafe_offset=i00] * w00 + vy_arr[unsafe_offset=i01] * w01 + vy_arr[unsafe_offset=i10] * w10 + vy_arr[unsafe_offset=i11] * w11
     return rx_val, ry_val
+
+
+def align_row[SIZE: Int = 192](
+    source: F64Ptr, velocity: F64Ptr, steps: Int, output: F64Ptr,
+    low: Float64, iy: Int, velocity32: Bool = False,
+):
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    var vel_y = velocity + PIXELS
+    var y = Float64(iy)
+    var row = iy * N
+    for ix in range(N):
+        var i = row + ix
+        var x = Float64(ix)
+        var dx = 0.0
+        var dy = 0.0
+        var vx = velocity[unsafe_offset=i]
+        var vy = vel_y[unsafe_offset=i]
+        for _ in range(steps):
+            var hx = x + (dx - vx * 0.5)
+            var hy = y + (dy - vy * 0.5)
+            vx, vy = bilinear_pair_nearest[SIZE](velocity, vel_y, hx, hy)
+            if velocity32:
+                vx = Float64(Float32(vx))
+                vy = Float64(Float32(vy))
+            dx -= vx
+            dy -= vy
+            vx, vy = bilinear_pair_nearest[SIZE](velocity, vel_y, x + dx, y + dy)
+            if velocity32:
+                vx = Float64(Float32(vx))
+                vy = Float64(Float32(vy))
+        output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, low)
 
 
 def align[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, steps: Int, output: F64Ptr, velocity32: Bool = False):
@@ -604,6 +636,62 @@ def advect[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, displacement: F64P
                 displacement[unsafe_offset=i] = dx
                 disp_y[unsafe_offset=i] = dy
                 output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
+
+
+def dilated_mask_i32[SIZE: Int = 192](field: F64Ptr, output: F64Ptr, distance: I32Ptr, threshold: Float64 = 10.0, radius: Int = 4):
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    var has_wet = False
+    for i in range(PIXELS):
+        if field[unsafe_offset=i] >= threshold:
+            has_wet = True
+            break
+    if not has_wet:
+        for i in range(PIXELS):
+            output[unsafe_offset=i] = nan[DType.float64]()
+        return
+    var d0 = Int32(0) if field[unsafe_offset=0] >= threshold else Int32(100000)
+    distance[unsafe_offset=0] = d0
+    for x in range(1, N):
+        d0 = Int32(0) if field[unsafe_offset=x] >= threshold else d0 + Int32(1)
+        distance[unsafe_offset=x] = d0
+    for y in range(1, N):
+        var row = y * N
+        var prev = row - N
+        var v = Int32(0) if field[unsafe_offset=row] >= threshold else min(Int32(100000), distance[unsafe_offset=prev] + Int32(1))
+        distance[unsafe_offset=row] = v
+        for x in range(1, N):
+            var i = row + x
+            if field[unsafe_offset=i] >= threshold:
+                v = Int32(0)
+            else:
+                v = min(v + Int32(1), distance[unsafe_offset=prev + x] + Int32(1))
+            distance[unsafe_offset=i] = v
+    comptime INV11 = 1.0 / 11.0
+    var base_r = Int32(radius + 11)
+    var last_row = (N - 1) * N
+    var v_last = distance[unsafe_offset=last_row + N - 1]
+    output[unsafe_offset=last_row + N - 1] = Float64(max(Int32(0), min(Int32(11), base_r - v_last))) * INV11
+    for xx in range(1, N):
+        var x = N - 1 - xx
+        var i = last_row + x
+        v_last = min(distance[unsafe_offset=i], v_last + Int32(1))
+        distance[unsafe_offset=i] = v_last
+        output[unsafe_offset=i] = Float64(max(Int32(0), min(Int32(11), base_r - v_last))) * INV11
+    for yy in range(1, N):
+        var y = N - 1 - yy
+        var row = y * N
+        var next = row + N
+        var i_end = row + N - 1
+        var v = min(distance[unsafe_offset=i_end], distance[unsafe_offset=next + N - 1] + Int32(1))
+        distance[unsafe_offset=i_end] = v
+        output[unsafe_offset=i_end] = Float64(max(Int32(0), min(Int32(11), base_r - v))) * INV11
+        for xx in range(1, N):
+            var x = N - 1 - xx
+            var i = row + x
+            v = min(distance[unsafe_offset=i], min(v + Int32(1), distance[unsafe_offset=next + x] + Int32(1)))
+            distance[unsafe_offset=i] = v
+            output[unsafe_offset=i] = Float64(max(Int32(0), min(Int32(11), base_r - v))) * INV11
 
 
 def dilated_mask[SIZE: Int = 192](field: F64Ptr, output: F64Ptr, distance: IndexPtr, threshold: Float64 = 10.0, radius: Int = 4):

@@ -31,8 +31,8 @@ from gpu_profile import StageTimer
 
 from gpu_fields import (
     PARAM_TARGET, PARAM_DIRECTION, PARAM_VELOCITY, PARAM_EPS,
-    initialize_members, evolve, evolve_paired, field_minimum, field_minimum_zero_dry,
-    field_minimum_from_blocks, apply_mask, count_dry,
+    initialize_members, initialize_members_paired, evolve, evolve_paired,
+    field_minimum, field_minimum_zero_dry, field_minimum_from_blocks, apply_mask, count_dry,
     local_sort, merge_sort, merge_sorted_tiles, cdf_match, prepare_cdf, apply_cdf,
     radix_init, radix_hist, radix_scan_tiles, radix_scatter, radix_fixup_ties, apply_cdf_radix,
     apply_mask_radix_init, apply_mask_radix_init_dry, perturb_scaled, advection_fused,
@@ -324,7 +324,7 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             ws.rng_position_gpu.enqueue_copy_from(rng_position)
 
         var cached = ws.readback.pointer
-        gpu.context.enqueue_function[initialize_members[SIZE]](ws.initial_gpu, ws.state, ws.field, ws.displacement, Int32(members), grid_dim=(members * 2 * LEVELS * PIXELS + 255) // 256, block_dim=256)
+        gpu.context.enqueue_function[initialize_members_paired[SIZE]](ws.initial_gpu, ws.state, ws.field, ws.displacement, Int32(members), grid_dim=(members * LEVELS * PIXELS + 255) // 256, block_dim=256)
         gpu.context.enqueue_function[mask_rows_coalesced[SIZE]](ws.field, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
         gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)
         var rp = rngs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()

@@ -111,11 +111,51 @@ def initialize_members[SIZE: Int = 192](initial: FPtr, state: FPtr, field: FPtr,
         put(displacement, 2 * i + 1, D2(0))
 
 
+def initialize_members_paired[SIZE: Int = 192](
+    initial: FPtr, state: FPtr, field: FPtr, displacement: FPtr, count: Int32,
+):
+    """Initialize level-paired C4 state layout: (member, slot, pair, pixel) for 128-bit coalesced access."""
+    comptime PIXELS = SIZE * SIZE
+    comptime PAIRS = LEVELS // 2
+    var i = global_idx.x
+    var total_pairs = Int(count) * 2 * PAIRS * PIXELS
+    if i < total_pairs:
+        var pixel = i % PIXELS
+        var rem = i // PIXELS
+        var pair = rem % PAIRS
+        rem = rem // PAIRS
+        var slot = rem & 1
+        var src_base = (slot * LEVELS + 2 * pair) * PIXELS + pixel
+        var a = get(initial, src_base)
+        var b = get(initial, src_base + PIXELS)
+        state.unsafe_store[width=4](4 * i, SIMD[DType.float32, 4](a[0], a[1], b[0], b[1]))
+    if i < Int(count) * PIXELS:
+        put(field, i, get(initial, 2 * LEVELS * PIXELS + i % PIXELS))
+        put(displacement, 2 * i, D2(0))
+        put(displacement, 2 * i + 1, D2(0))
+
+
+def pack_vel_dir[SIZE: Int = 192](params: FPtr, vel_dir: FPtr):
+    """Pack [vel_x, vel_y, dir_x, dir_y] per pixel (32B/pixel) so bilinear gathers hit 4x fewer cache lines."""
+    comptime PIXELS = SIZE * SIZE
+    comptime PARAM_DIR = 60 + 2 * PIXELS
+    comptime PARAM_VEL = 60 + 6 * PIXELS
+    var p = global_idx.x
+    if p >= PIXELS:
+        return
+    var vx = get(params + PARAM_VEL, p)
+    var vy = get(params + PARAM_VEL, PIXELS + p)
+    var dx = get(params + PARAM_DIR, p)
+    var dy = get(params + PARAM_DIR, PIXELS + p)
+    vel_dir.unsafe_store[width=4](8 * p, SIMD[DType.float32, 4](vx[0], vx[1], vy[0], vy[1]))
+    vel_dir.unsafe_store[width=4](8 * p + 4, SIMD[DType.float32, 4](dx[0], dx[1], dy[0], dy[1]))
+
+
 def evolve_paired[SIZE: Int = 192](
     state: FPtr, cascades: FPtr, stats: FPtr, params: FPtr, field: FPtr,
     block_lows: FPtr, lead: Int32, count: Int32,
 ):
-    """Fused normalize + AR(2) evolve (ping-pong state slots) + recompose + block minimum."""
+    """Fused normalize + AR(2) evolve (ping-pong C4 level-paired state) + recompose + block minimum."""
     comptime PIXELS = SIZE * SIZE
     comptime PAIRS = LEVELS // 2
     var i = global_idx.x
@@ -135,23 +175,29 @@ def evolve_paired[SIZE: Int = 192](
     if i < Int(count) * PIXELS:
         var pixel = i % PIXELS
         result = D2(0)
-        var old_base = (member * 2 * LEVELS + old_slot * LEVELS) * PIXELS + pixel
-        var rec_base = (member * 2 * LEVELS + rec_slot * LEVELS) * PIXELS + pixel
+        var old_base = ((member * 2 + old_slot) * PAIRS) * PIXELS + pixel
+        var rec_base = ((member * 2 + rec_slot) * PAIRS) * PIXELS + pixel
         comptime for pair in range(PAIRS):
             var c = cascades.unsafe_load[width=4](4 * ((member * PAIRS + pair) * PIXELS + pixel))
-            comptime for sub in range(2):
-                comptime level = 2 * pair + sub
-                var raw = D2(c[2 * sub], c[2 * sub + 1])
-                var st = s_stats[level]
-                var innov = dd_mul(dd_add(raw, -D2(st[0], st[1])), D2(st[2], st[3]))
-                var old = old_base + level * PIXELS
-                var recent = rec_base + level * PIXELS
-                var previous = get(state, recent)
-                var value = dd_mul(s_params[12 + 3 * level], previous)
-                value = dd_add(value, dd_mul(s_params[12 + 3 * level + 1], get(state, old)))
-                value = dd_add(value, dd_mul(s_params[12 + 3 * level + 2], innov))
-                put(state, old, value)
-                result = dd_add(result, dd_add(dd_mul(value, s_params[6 + level]), s_params[level]))
+            var old_c = state.unsafe_load[width=4](4 * (old_base + pair * PIXELS))
+            var rec_c = state.unsafe_load[width=4](4 * (rec_base + pair * PIXELS))
+            comptime l0 = 2 * pair
+            var st0 = s_stats[l0]
+            var innov0 = dd_mul(dd_add(D2(c[0], c[1]), -D2(st0[0], st0[1])), D2(st0[2], st0[3]))
+            var val0 = dd_mul(s_params[12 + 3 * l0], D2(rec_c[0], rec_c[1]))
+            val0 = dd_add(val0, dd_mul(s_params[12 + 3 * l0 + 1], D2(old_c[0], old_c[1])))
+            val0 = dd_add(val0, dd_mul(s_params[12 + 3 * l0 + 2], innov0))
+            result = dd_add(result, dd_add(dd_mul(val0, s_params[6 + l0]), s_params[l0]))
+
+            comptime l1 = 2 * pair + 1
+            var st1 = s_stats[l1]
+            var innov1 = dd_mul(dd_add(D2(c[2], c[3]), -D2(st1[0], st1[1])), D2(st1[2], st1[3]))
+            var val1 = dd_mul(s_params[12 + 3 * l1], D2(rec_c[2], rec_c[3]))
+            val1 = dd_add(val1, dd_mul(s_params[12 + 3 * l1 + 1], D2(old_c[2], old_c[3])))
+            val1 = dd_add(val1, dd_mul(s_params[12 + 3 * l1 + 2], innov1))
+            result = dd_add(result, dd_add(dd_mul(val1, s_params[6 + l1]), s_params[l1]))
+
+            state.unsafe_store[width=4](4 * (old_base + pair * PIXELS), SIMD[DType.float32, 4](val0[0], val0[1], val1[0], val1[1]))
         put(field, i, result)
     s_min[t] = result
     barrier()

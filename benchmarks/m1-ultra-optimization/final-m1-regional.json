@@ -23,8 +23,8 @@
       "output_sha256": "d226247d76716fe672a81e034697af331dc3e9357ea24fa1cbae1e3f43d7ef6a",
       "reference_sha256": "3c7478912053402cb7d8e93df4854acebc3a6801706d6416e03f3241380eb4b4",
       "native_seconds": [
-        0.0031456248834729195,
-        0.0020277919247746468
+        0.00346958264708519,
+        0.001862458884716034
       ],
       "comparison": {
         "shape": [
@@ -66,8 +66,8 @@
       "output_sha256": "95f58d7dbde5ea739573b498b31c60228a337d557f2eb694ba6877451c73b882",
       "reference_sha256": "3c7478912053402cb7d8e93df4854acebc3a6801706d6416e03f3241380eb4b4",
       "native_seconds": [
-        0.04563070833683014,
-        0.00818166695535183
+        0.05359733384102583,
+        0.007633291184902191
       ],
       "comparison": {
         "shape": [
@@ -109,8 +109,8 @@
       "output_sha256": "659876696804e32202f7305a0a82580d2be7326ac5767268cff6ab7f8034b13f",
       "reference_sha256": "4dc9e811b81a315b848276edfd5f53ac47ac03a6ed858a2e6397bf3f740449ca",
       "native_seconds": [
-        0.005996624939143658,
-        0.0055203745141625404
+        0.006177166476845741,
+        0.005480249412357807
       ],
       "comparison": {
         "shape": [
@@ -152,8 +152,8 @@
       "output_sha256": "6bce26f9b5ce50d545c13df82ba42bd884f1cf0ab401f19982c437026ec2726c",
       "reference_sha256": "4dc9e811b81a315b848276edfd5f53ac47ac03a6ed858a2e6397bf3f740449ca",
       "native_seconds": [
-        0.16543129179626703,
-        0.010638125240802765
+        0.10672841686755419,
+        0.012061707675457
       ],
       "comparison": {
         "shape": [
@@ -195,8 +195,8 @@
       "output_sha256": "13ac50e6465191e5961a9b01a38b6474222b0e53dc992b55a060a1bb06233760",
       "reference_sha256": "2f406dd920d7caeee959569ff27dbf6f979c5075635a367bd04250adc93ea8b4",
       "native_seconds": [
-        0.012542333453893661,
-        0.011105291545391083
+        0.012477166950702667,
+        0.01054316759109497
       ],
       "comparison": {
         "shape": [
@@ -238,8 +238,8 @@
       "output_sha256": "495724ec29621451a185add0641db6ab51686ddf6ea355b67c13c181e02d1996",
       "reference_sha256": "2f406dd920d7caeee959569ff27dbf6f979c5075635a367bd04250adc93ea8b4",
       "native_seconds": [
-        0.030287208035588264,
-        0.016597582958638668
+        0.02806608285754919,
+        0.013669000007212162
       ],
       "comparison": {
         "shape": [
@@ -281,8 +281,8 @@
       "output_sha256": "9e6445395e1eb63b9b19bb34cbd4859c8dd24a0a178990b1b67f651416ccf9b5",
       "reference_sha256": "9907b8cd521f2b699f093480449a685f80958db24d29876b1a3e85271e728c18",
       "native_seconds": [
-        0.020167624577879906,
-        0.018073292449116707
+        0.01798862498253584,
+        0.017358625307679176
       ],
       "comparison": {
         "shape": [
@@ -325,8 +325,8 @@
       "output_sha256": "a490721b8479c3eb4f4b5b100e1d898b8a283602b042724a062e76b6109ed2d8",
       "reference_sha256": "9907b8cd521f2b699f093480449a685f80958db24d29876b1a3e85271e728c18",
       "native_seconds": [
-        0.08316791616380215,
-        0.02299675066024065
+        0.07022316753864288,
+        0.01834783237427473
       ],
       "comparison": {
         "shape": [
@@ -369,8 +369,8 @@
       "output_sha256": "72dc9a3af6f489fc1847d94827420ddbab9e2d9fd4cd59682d5c68a2fbab9809",
       "reference_sha256": "a8d96454c7fbd30be7786f9798cc0183c6afaed5d12bfd3281ad02b374f61b26",
       "native_seconds": [
-        0.08390033431351185,
-        0.07888370845466852
+        0.07788091618567705,
+        0.07440329249948263
       ],
       "comparison": {
         "shape": [
@@ -412,8 +412,8 @@
       "output_sha256": "35adb9b43cff244752171652fcd2b98c0c12f1bbfff4dcd107971fd2cacfffdf",
       "reference_sha256": "a8d96454c7fbd30be7786f9798cc0183c6afaed5d12bfd3281ad02b374f61b26",
       "native_seconds": [
-        0.09767454210668802,
-        0.06495420914143324
+        0.08300312515348196,
+        0.0466212909668684
       ],
       "comparison": {
         "shape": [
@@ -455,8 +455,8 @@
       "output_sha256": "1032ea03e48e72bc39c7cb4fca2f7a7d04a89c04cda2e9390acc3018508f3c9c",
       "reference_sha256": "6e8f71ac5a403a98771640b906115a4a8bb4f2d8d8787efcd329c8433fe92bd1",
       "native_seconds": [
-        0.005693124607205391,
-        0.005708084441721439
+        0.006256542168557644,
+        0.005199708975851536
       ],
       "comparison": {
         "shape": [
@@ -498,8 +498,8 @@
       "output_sha256": "7ee5a2a7f765efbac04ddbb05cd9e76cd337c0e02f11b60bee6753fa396ca74e",
       "reference_sha256": "6e8f71ac5a403a98771640b906115a4a8bb4f2d8d8787efcd329c8433fe92bd1",
       "native_seconds": [
-        0.03433845844119787,
-        0.0210254592821002
+        0.03273791540414095,
+        0.021450583823025227
       ],
       "comparison": {
         "shape": [
@@ -541,8 +541,8 @@
       "output_sha256": "b8ed100385516ebfb2b09f184211e9684ed1ad9d2239a327e588aaf23d9b665f",
       "reference_sha256": "d6fad565f51138c7fd1eb784b2f5de97594c64eda7897c948528f2028f5cef8b",
       "native_seconds": [
-        0.0044813333079218864,
-        0.0038989996537566185
+        0.0038137072697281837,
+        0.00391324982047081
       ],
       "comparison": {
         "shape": [
@@ -584,8 +584,8 @@
       "output_sha256": "5601181858a39c7d2867761753d40477e61e525a340c7ad65048ca9b092b3261",
       "reference_sha256": "d6fad565f51138c7fd1eb784b2f5de97594c64eda7897c948528f2028f5cef8b",
       "native_seconds": [
-        0.0220874585211277,
-        0.009865040890872478
+        0.022273999638855457,
+        0.009127874858677387
       ],
       "comparison": {
         "shape": [
@@ -627,8 +627,8 @@
       "output_sha256": "cfe3879eaa45add0a0c09facac6885cbc32122720e5ccbcd89eb88fa0e9682fa",
       "reference_sha256": "08074f70039abe5c222552521c42d3641dda1a3c9b09daed10e4cf745762c9a6",
       "native_seconds": [
-        0.2102386662736535,
-        0.21023475006222725
+        0.1893705427646637,
+        0.19075537472963333
       ],
       "comparison": {
         "shape": [
@@ -670,8 +670,8 @@
       "output_sha256": "0f5a7cbb765780d6eab74cd41db5317237def4dc2f558a064430d589b94c9891",
       "reference_sha256": "08074f70039abe5c222552521c42d3641dda1a3c9b09daed10e4cf745762c9a6",
       "native_seconds": [
-        0.21983224991708994,
-        0.12801279220730066
+        0.235686375759542,
+        0.18895262479782104
       ],
       "comparison": {
         "shape": [
@@ -713,8 +713,8 @@
       "output_sha256": "bdb077a4f8ae8cfcab86520cda4ad09eacc7b0ffd0565116031b118ab8bcc44f",
       "reference_sha256": "57c9709014d86bf76abda0d4085b662eaea680633179e86aefc01a6c722f2f81",
       "native_seconds": [
-        1.7014529164880514,
-        1.6725390423089266
+        1.6291791666299105,
+        1.59586491715163
       ],
       "comparison": {
         "shape": [
@@ -756,8 +756,8 @@
       "output_sha256": "15f3e5f9113e18a266f08aa675dbda66129a1f200ed892e76c7d6aab3f440c70",
       "reference_sha256": "57c9709014d86bf76abda0d4085b662eaea680633179e86aefc01a6c722f2f81",
       "native_seconds": [
-        1.1887869155034423,
-        0.6990740420296788
+        1.187365708872676,
+        0.6661257082596421
       ],
       "comparison": {
         "shape": [
@@ -802,22 +802,22 @@
   "native_manifests": {
     "cpu": {
       "library": "libmojosteps_cpu.dylib",
-      "sha256": "5a35f5adf2aaa9aed8b2ce34933ead605b3640ba314061adb7408caee5aa0904",
+      "sha256": "7c7daed394b0e11dcf5980aadaec480564d405d8533e27238cd992e50845d3fb",
       "source_sha256": {
         "src/fft_bridge.cpp": "5a753ec4540c0c685f97539051fe38213a9720b92030d12d02562f9792a02bfd",
         "src/mojo/gpu_core.mojo": "793d564c8e9eeca8611d426715b4892ec89bf3d152e77e2819276fa7d3b05c2d",
         "src/mojo/gpu_fft.mojo": "e32854717945383921fcdfeef267628d0c1b8252a511e374fbef0b1ab011047f",
-        "src/mojo/gpu_fields.mojo": "5f42a78c260bb4e097e0ade93eca4207ee3900bb214bca8b340fcb8d5493e74a",
+        "src/mojo/gpu_fields.mojo": "0fa76f9c207a678bb91e7d26054038d33e3f6c46aac70eaaff67cf084cc4a362",
         "src/mojo/gpu_model.mojo": "dd668dbdec488caa1d1c811c2d7fb3ba4e65acb34c5cdfd8843cea312a2eb226",
         "src/mojo/gpu_noise.mojo": "f191f86d22fbe2f559cc74f2b690737115f739249a35976c31bfe94e0fdc4899",
         "src/mojo/gpu_profile.mojo": "02d0a0453d39115a0b34c3f34a04e2438a00200c17caf85e96a86040934f3dbd",
-        "src/mojo/gpu_resident.mojo": "63831895542a2806336fa795618e2b43401531571a51fa9e6880caa92882b4c9",
-        "src/mojo/gpu_rng.mojo": "bbefbbcdd692f4e977cf0423601a2c159a0336d118c6570ba4d67fc31648949d",
+        "src/mojo/gpu_resident.mojo": "f8d37fb578dd8b9727560f615673dd79ea737450c1545d77c5e45dbef175bd07",
+        "src/mojo/gpu_rng.mojo": "7e6c0986e86483de5891c0b5cb86883caacfcb19ba54a79c6e79916faf73eefe",
         "src/mojo/native_config.mojo": "73057105248a6058638995e59fe83e7952627fcec9d1bed9e53412e9efcdc082",
-        "src/mojo/native_core.mojo": "1f3a6bffa0b9a0c60267b31f19676e904ddded906a5b3de4ed78336c7c93a443",
+        "src/mojo/native_core.mojo": "54f5a1992c2d3f724c3e8837c819cc8e8d4233ba550fedb3ef82a0ff51bc8921",
         "src/mojo/native_fft.mojo": "cfbb53e028eeba215afbef9c0de4ba64791ab8d16139948c21c872454c00348c",
-        "src/mojo/native_fields.mojo": "170717eee27acb040cb6d5d395dbf130f2eb67c311294a165f5a2cf794387584",
-        "src/mojo/native_rng.mojo": "45d8e4edb0a4f9756a157c21a15439f84bcdced14558535022e5ff17da5ff227",
+        "src/mojo/native_fields.mojo": "5ae17523bb150f30c6c59cce15201a58e6d502cb19cb7e49a1f329f548eed464",
+        "src/mojo/native_rng.mojo": "1c74acf52e9e45142029f488f7e1d68fc793550d1f62bc44c4936e64108a8297",
         "src/mojo/probe_native.mojo": "45a6bac238d4c87294a34cb7e6ec2b4f958defd547d53405440fef1a7db1420f",
         "third_party/pocketfft/LICENSE.md": "a85ca13fdf90160b64a0698215868c13b74d835ad0a4e2ba44713b8c5058a056",
         "third_party/pocketfft/UPSTREAM.json": "3b8f7cec6525332143ecc7a166647cd2c27e6df6b1ee6f09555d2abb33189650",

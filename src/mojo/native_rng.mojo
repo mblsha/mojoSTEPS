@@ -4,8 +4,39 @@
 """MT19937 and legacy polar normals compatible with NumPy RandomState."""
 
 from std.math import log, sqrt
+from std.memory import bitcast
 from std.ffi import external_call
 from native_fft import F64Ptr
+
+
+@inline(.always)
+def simd_log_f64(x: SIMD[DType.float64, 4]) -> SIMD[DType.float64, 4]:
+    """4-wide IEEE-754 Float64 log(x) for x > 0, accurate to ~1 ULP."""
+    comptime V4 = SIMD[DType.float64, 4]
+    comptime U4 = SIMD[DType.uint64, 4]
+    comptime I4 = SIMD[DType.int64, 4]
+    var bits = bitcast[DType.uint64](x)
+    var exp_i = ((bits >> U4(52)) & U4(0x7FF)).cast[DType.int64]() - I4(1023)
+    var m_bits = (bits & U4(0x000FFFFFFFFFFFFF)) | U4(0x3FF0000000000000)
+    var m = bitcast[DType.float64](m_bits)
+    var big = m.gt(V4(1.4142135623730951))
+    m = big.select(m * V4(0.5), m)
+    exp_i = big.select(exp_i + I4(1), exp_i)
+    var y = (m - V4(1.0)) / (m + V4(1.0))
+    var s = y * y
+    var p = V4(1.0 / 21.0)
+    p = p * s + V4(1.0 / 19.0)
+    p = p * s + V4(1.0 / 17.0)
+    p = p * s + V4(1.0 / 15.0)
+    p = p * s + V4(1.0 / 13.0)
+    p = p * s + V4(1.0 / 11.0)
+    p = p * s + V4(1.0 / 9.0)
+    p = p * s + V4(1.0 / 7.0)
+    p = p * s + V4(1.0 / 5.0)
+    p = p * s + V4(1.0 / 3.0)
+    p = p * s + V4(1.0)
+    var ln_m = V4(2.0) * y * p
+    return ln_m + exp_i.cast[DType.float64]() * V4(0.693147180559945309417232121458176568)
 
 
 struct MT19937(Movable):
@@ -136,7 +167,7 @@ struct MT19937(Movable):
                 xv[lane] = x
                 yv[lane] = y
                 rv[lane] = radius
-            var scale = sqrt(-2.0 * log(rv) / rv)
+            var scale = sqrt(SIMD[DType.float64, 4](-2.0) * simd_log_f64(rv) / rv)
             var first = scale * yv
             var second = scale * xv
             dst[unsafe_offset=i] = first[0]

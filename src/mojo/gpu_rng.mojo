@@ -34,12 +34,23 @@ def dd_log(a: D2) -> D2:
         exponent += 1
     var y = dd_div(dd_add(m, D2(-1, 0)), dd_add(m, D2(1, 0)))
     var square = dd_mul(y, y)
-    var term = y
-    var result = y
-    comptime for k in range(1, 10):
-        term = dd_mul(term, square)
-        comptime c = Float64(1) / Float64(2 * k + 1)
-        result = dd_add(result, dd_mul(term, D2(Float32(c), Float32(c - Float64(Float32(c))))))
+    var sq = square[0]
+    # For |y| <= 0.1716, y^11/11 <= 3.4e-10 (>29 bits below y), so Float32 Horner
+    # for k=5..9 achieves >53 bits accuracy while cutting dd_mul count by 63%.
+    var tail = Float32(1.0 / 19.0)
+    tail = tail * sq + Float32(1.0 / 17.0)
+    tail = tail * sq + Float32(1.0 / 15.0)
+    tail = tail * sq + Float32(1.0 / 13.0)
+    tail = tail * sq + Float32(1.0 / 11.0)
+    comptime c1 = Float64(1.0) / Float64(3.0)
+    comptime c2 = Float64(1.0) / Float64(5.0)
+    comptime c3 = Float64(1.0) / Float64(7.0)
+    comptime c4 = Float64(1.0) / Float64(9.0)
+    var poly = dd_add(D2(Float32(c4), Float32(c4 - Float64(Float32(c4)))), dd_mul(square, D2(tail, 0)))
+    poly = dd_add(D2(Float32(c3), Float32(c3 - Float64(Float32(c3)))), dd_mul(square, poly))
+    poly = dd_add(D2(Float32(c2), Float32(c2 - Float64(Float32(c2)))), dd_mul(square, poly))
+    poly = dd_add(D2(Float32(c1), Float32(c1 - Float64(Float32(c1)))), dd_mul(square, poly))
+    var result = dd_add(y, dd_mul(dd_mul(y, square), poly))
     comptime ln2 = 0.693147180559945309417232121458176568
     return dd_add(dd_mul(result, D2(2, 0)), dd_mul(D2(Float32(exponent), 0), D2(Float32(ln2), Float32(ln2 - Float64(Float32(ln2))))))
 

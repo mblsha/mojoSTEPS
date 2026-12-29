@@ -20,8 +20,8 @@ from native_rng import MT19937
 from native_config import RuntimeOptions
 from native_fields import (
     IndexPtr, U64Ptr, I32Ptr, sum_values, sum_sq_diff, sum_and_sumsq, normalize, normalize_into, statistics,
-    minimum, align, advect, advect_interleaved, advect_perturbed, dilated_mask, sort_indices, probability_match,
-    probability_match_fast, float64_to_sortable_u64, radix_sort_pairs,
+    minimum, align, align_row, advect, advect_interleaved, advect_perturbed, dilated_mask, dilated_mask_i32,
+    sort_indices, probability_match, probability_match_fast, float64_to_sortable_u64, radix_sort_pairs,
 )
 
 comptime LEVELS = 6
@@ -181,7 +181,37 @@ struct Model[SIZE: Int = 192](Movable):
         var aligned = List[Float64](length=3 * Self.PIXELS, fill=0)
         var aligned_ptr = data(aligned)
         var dir_ptr = data(self.direction)
-        if num_w > 1:
+        if num_w > 1 and Self.N >= 192:
+            var low0 = minimum[Self.SIZE](input)
+            var low1 = minimum[Self.SIZE](input + Self.PIXELS)
+            def align_row_task(task: Int) {imm}:
+                var y = task % Self.N
+                var kind = task // Self.N
+                if kind == 0:
+                    align_row[Self.SIZE](input, velocity, 2, aligned_ptr, low0, y, velocity32)
+                elif kind == 1:
+                    align_row[Self.SIZE](input + Self.PIXELS, velocity, 1, aligned_ptr + Self.PIXELS, low1, y, velocity32)
+                else:
+                    var row = y * Self.N
+                    for x in range(Self.N):
+                        var i = row + x
+                        aligned_ptr[unsafe_offset=2 * Self.PIXELS + i] = input[unsafe_offset=2 * Self.PIXELS + i]
+                        var vx = velocity[unsafe_offset=i]
+                        var vy = velocity[unsafe_offset=Self.PIXELS + i]
+                        var length = sqrt(vx * vx + vy * vy)
+                        if velocity32:
+                            var x32 = Float32(vx)
+                            var y32 = Float32(vy)
+                            var length32 = sqrt(x32 * x32 + y32 * y32)
+                            length = Float64(length32)
+                        if length > 1e-12:
+                            dir_ptr[unsafe_offset=i] = vx / length
+                            dir_ptr[unsafe_offset=Self.PIXELS + i] = vy / length
+                            if velocity32:
+                                dir_ptr[unsafe_offset=i] = Float64(Float32(vx) / Float32(length))
+                                dir_ptr[unsafe_offset=Self.PIXELS + i] = Float64(Float32(vy) / Float32(length))
+            parallelize(align_row_task, 3 * Self.N, min(num_w, 3 * Self.N))
+        elif num_w > 1:
             def align_task(task: Int) {imm}:
                 if task == 0:
                     align[Self.SIZE](input, velocity, 2, aligned_ptr, velocity32)
@@ -622,7 +652,7 @@ def simulate_member_ws[SIZE: Int = 192](
             var now = perf_counter_ns()
             t_cdf += now - t_start
             t_start = now
-        dilated_mask[SIZE](mtd, mask_ptr, ip, options.precip_thr, options.mask_radius())
+        dilated_mask_i32[SIZE](mtd, mask_ptr, ix0, options.precip_thr, options.mask_radius())
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_mask += now - t_start
