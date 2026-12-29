@@ -549,13 +549,6 @@ def simulate_member_ws[SIZE: Int = 192](
             t_rng += now - t_start
             t_start = now
         ws.fft.forward_inplace()
-        var j = 0
-        while j <= 2 * FREQUENCIES - 4:
-            sp.unsafe_store[width=4](j, fc.unsafe_load[width=4](j))
-            j += 4
-        while j < 2 * FREQUENCIES:
-            sp[unsafe_offset=j] = fc[unsafe_offset=j]
-            j += 1
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_noise_fft += now - t_start
@@ -565,18 +558,38 @@ def simulate_member_ws[SIZE: Int = 192](
         var rec_slot = 1 - old_slot
         for level in range(LEVELS):
             var wptr = combined_filters + level * FREQUENCIES
-            var k = 0
-            while k <= FREQUENCIES - 2:
-                var w0 = wptr[unsafe_offset=k]
-                var w1 = wptr[unsafe_offset=k + 1]
-                var wv = SIMD[DType.float64, 4](w0, w0, w1, w1)
-                fc.unsafe_store[width=4](2 * k, sp.unsafe_load[width=4](2 * k) * wv)
-                k += 2
-            while k < FREQUENCIES:
-                var w = wptr[unsafe_offset=k]
-                fc[unsafe_offset=2 * k] = sp[unsafe_offset=2 * k] * w
-                fc[unsafe_offset=2 * k + 1] = sp[unsafe_offset=2 * k + 1] * w
-                k += 1
+            if level == 0:
+                # Fuse saving the raw spectrum into sp with level-0 filter multiply into fc.
+                var k = 0
+                while k <= FREQUENCIES - 2:
+                    var c4 = fc.unsafe_load[width=4](2 * k)
+                    sp.unsafe_store[width=4](2 * k, c4)
+                    var w0 = wptr[unsafe_offset=k]
+                    var w1 = wptr[unsafe_offset=k + 1]
+                    fc.unsafe_store[width=4](2 * k, c4 * SIMD[DType.float64, 4](w0, w0, w1, w1))
+                    k += 2
+                while k < FREQUENCIES:
+                    var c0 = fc[unsafe_offset=2 * k]
+                    var c1 = fc[unsafe_offset=2 * k + 1]
+                    sp[unsafe_offset=2 * k] = c0
+                    sp[unsafe_offset=2 * k + 1] = c1
+                    var w = wptr[unsafe_offset=k]
+                    fc[unsafe_offset=2 * k] = c0 * w
+                    fc[unsafe_offset=2 * k + 1] = c1 * w
+                    k += 1
+            else:
+                var k = 0
+                while k <= FREQUENCIES - 2:
+                    var w0 = wptr[unsafe_offset=k]
+                    var w1 = wptr[unsafe_offset=k + 1]
+                    var wv = SIMD[DType.float64, 4](w0, w0, w1, w1)
+                    fc.unsafe_store[width=4](2 * k, sp.unsafe_load[width=4](2 * k) * wv)
+                    k += 2
+                while k < FREQUENCIES:
+                    var w = wptr[unsafe_offset=k]
+                    fc[unsafe_offset=2 * k] = sp[unsafe_offset=2 * k] * w
+                    fc[unsafe_offset=2 * k + 1] = sp[unsafe_offset=2 * k + 1] * w
+                    k += 1
             ws.fft.inverse_unscaled()
             # Single-pass sum + sum_sq, then fused normalize + AR(2) evolve (ping-pong state) + recompose
             var n_sum, n_sumsq = sum_and_sumsq(fr, PIXELS)

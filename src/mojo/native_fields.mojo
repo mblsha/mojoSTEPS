@@ -40,7 +40,7 @@ def sum_values(values: F64Ptr, count: Int) -> Float64:
 
 
 def sum_and_sumsq(values: F64Ptr, count: Int) -> Tuple[Float64, Float64]:
-    if count < 8:
+    if count < 16:
         var s = -0.0
         var q = -0.0
         for i in range(count):
@@ -50,27 +50,29 @@ def sum_and_sumsq(values: F64Ptr, count: Int) -> Tuple[Float64, Float64]:
         return s, q
     if count > 2048:
         var half = count // 2
-        half -= half % 8
+        half -= half % 16
         var s0, q0 = sum_and_sumsq(values, half)
         var s1, q1 = sum_and_sumsq(values + half, count - half)
         return s0 + s1, q0 + q1
     var v0 = values.unsafe_load[width=4](0)
     var v1 = values.unsafe_load[width=4](4)
-    var s0 = v0
-    var s1 = v1
-    var q0 = v0 * v0
-    var q1 = v1 * v1
-    var i = 8
-    while i <= count - 8:
+    var v2 = values.unsafe_load[width=4](8)
+    var v3 = values.unsafe_load[width=4](12)
+    var s0 = v0; var s1 = v1; var s2 = v2; var s3 = v3
+    var q0 = v0 * v0; var q1 = v1 * v1; var q2 = v2 * v2; var q3 = v3 * v3
+    var i = 16
+    while i <= count - 16:
         var a0 = values.unsafe_load[width=4](i)
         var a1 = values.unsafe_load[width=4](i + 4)
-        s0 += a0
-        s1 += a1
-        q0 += a0 * a0
-        q1 += a1 * a1
-        i += 8
-    var s = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
-    var q = ((q0[0] + q0[1]) + (q0[2] + q0[3])) + ((q1[0] + q1[1]) + (q1[2] + q1[3]))
+        var a2 = values.unsafe_load[width=4](i + 8)
+        var a3 = values.unsafe_load[width=4](i + 12)
+        s0 += a0; s1 += a1; s2 += a2; s3 += a3
+        q0 += a0 * a0; q1 += a1 * a1; q2 += a2 * a2; q3 += a3 * a3
+        i += 16
+    var sa = (s0 + s1) + (s2 + s3)
+    var qa = (q0 + q1) + (q2 + q3)
+    var s = (sa[0] + sa[1]) + (sa[2] + sa[3])
+    var q = (qa[0] + qa[1]) + (qa[2] + qa[3])
     while i < count:
         var v = values[unsafe_offset=i]
         s += v
