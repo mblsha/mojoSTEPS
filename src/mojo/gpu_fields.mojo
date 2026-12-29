@@ -28,8 +28,7 @@ def get(p: FPtr, i: Int) -> D2:
 
 @inline(.always)
 def put(p: FPtr, i: Int, v: D2):
-    p[2 * i] = v[0]
-    p[2 * i + 1] = v[1]
+    p.unsafe_store[width=2](2 * i, v)
 
 @inline(.always)
 def less(a: D2, b: D2) -> Bool:
@@ -90,10 +89,14 @@ def sample[SIZE: Int = 192](p: FPtr, offset: Int, x0: D2, y0: D2, nearest: Bool,
         var top = dd_add(a, dd_mul(dd_add(b, -a), fx))
         var bottom = dd_add(c, dd_mul(dd_add(d, -c), fx))
         return dd_add(top, dd_mul(dd_add(bottom, -top), fy))
-    var v = dd_mul(dd_mul(get(p, offset + iy * N + ix), ry), rx)
-    v = dd_add(v, dd_mul(dd_mul(get(p, offset + iy * N + ix1), ry), fx))
-    v = dd_add(v, dd_mul(dd_mul(get(p, offset + iy1 * N + ix), fy), rx))
-    v = dd_add(v, dd_mul(dd_mul(get(p, offset + iy1 * N + ix1), fy), fx))
+    var w00 = dd_mul(ry, rx)
+    var w01 = dd_mul(ry, fx)
+    var w10 = dd_mul(fy, rx)
+    var w11 = dd_mul(fy, fx)
+    var v = dd_mul(get(p, offset + iy * N + ix), w00)
+    v = dd_add(v, dd_mul(get(p, offset + iy * N + ix1), w01))
+    v = dd_add(v, dd_mul(get(p, offset + iy1 * N + ix), w10))
+    v = dd_add(v, dd_mul(get(p, offset + iy1 * N + ix1), w11))
     return v
 
 
@@ -109,42 +112,76 @@ def initialize_members[SIZE: Int = 192](initial: FPtr, state: FPtr, field: FPtr,
 
 
 def evolve_paired[SIZE: Int = 192](
-    state: FPtr, cascades: FPtr, stats: FPtr, params: FPtr, field: FPtr, count: Int32,
+    state: FPtr, cascades: FPtr, stats: FPtr, params: FPtr, field: FPtr,
+    block_lows: FPtr, lead: Int32, count: Int32,
 ):
-    """Fused cascade normalization + AR(2) evolution + recomposition with shared-cached params & stats."""
+    """Fused normalize + AR(2) evolve (ping-pong state slots) + recompose + block minimum."""
     comptime PIXELS = SIZE * SIZE
     comptime PAIRS = LEVELS // 2
     var i = global_idx.x
     var t = thread_idx.x
     var member = (block_idx.x * 256) // PIXELS
+    var old_slot = Int(lead & 1)
+    var rec_slot = 1 - old_slot
     var s_params = unsafe_stack_allocation[30, D2, address_space=.SHARED]()
     var s_stats = unsafe_stack_allocation[6, SIMD[DType.float32, 4], address_space=.SHARED]()
+    var s_min = unsafe_stack_allocation[256, D2, address_space=.SHARED]()
     if t < 30:
         s_params[t] = get(params, t)
     if t < 6 and member < Int(count):
         s_stats[t] = stats.unsafe_load[width=4](4 * (member * LEVELS + t))
     barrier()
-    if i >= Int(count) * PIXELS:
-        return
-    var pixel = i % PIXELS
-    var result = D2(0)
-    comptime for pair in range(PAIRS):
-        var c = cascades.unsafe_load[width=4](4 * ((member * PAIRS + pair) * PIXELS + pixel))
-        comptime for sub in range(2):
-            comptime level = 2 * pair + sub
-            var raw = D2(c[2 * sub], c[2 * sub + 1])
-            var st = s_stats[level]
-            var innov = dd_mul(dd_add(raw, -D2(st[0], st[1])), D2(st[2], st[3]))
-            var old = (member * 2 * LEVELS + level) * PIXELS + pixel
-            var recent = old + LEVELS * PIXELS
-            var previous = get(state, recent)
-            var value = dd_mul(s_params[12 + 3 * level], previous)
-            value = dd_add(value, dd_mul(s_params[12 + 3 * level + 1], get(state, old)))
-            value = dd_add(value, dd_mul(s_params[12 + 3 * level + 2], innov))
-            put(state, old, previous)
-            put(state, recent, value)
-            result = dd_add(result, dd_add(dd_mul(value, s_params[6 + level]), s_params[level]))
-    put(field, i, result)
+    var result = D2(3.4e38, 0)
+    if i < Int(count) * PIXELS:
+        var pixel = i % PIXELS
+        result = D2(0)
+        var old_base = (member * 2 * LEVELS + old_slot * LEVELS) * PIXELS + pixel
+        var rec_base = (member * 2 * LEVELS + rec_slot * LEVELS) * PIXELS + pixel
+        comptime for pair in range(PAIRS):
+            var c = cascades.unsafe_load[width=4](4 * ((member * PAIRS + pair) * PIXELS + pixel))
+            comptime for sub in range(2):
+                comptime level = 2 * pair + sub
+                var raw = D2(c[2 * sub], c[2 * sub + 1])
+                var st = s_stats[level]
+                var innov = dd_mul(dd_add(raw, -D2(st[0], st[1])), D2(st[2], st[3]))
+                var old = old_base + level * PIXELS
+                var recent = rec_base + level * PIXELS
+                var previous = get(state, recent)
+                var value = dd_mul(s_params[12 + 3 * level], previous)
+                value = dd_add(value, dd_mul(s_params[12 + 3 * level + 1], get(state, old)))
+                value = dd_add(value, dd_mul(s_params[12 + 3 * level + 2], innov))
+                put(state, old, value)
+                result = dd_add(result, dd_add(dd_mul(value, s_params[6 + level]), s_params[level]))
+        put(field, i, result)
+    s_min[t] = result
+    barrier()
+    comptime for stage in range(8):
+        comptime half = 128 >> stage
+        if t < half:
+            s_min[t] = lesser(s_min[t], s_min[t + half])
+        barrier()
+    if t == 0:
+        put(block_lows, block_idx.x, s_min[0])
+
+
+def field_minimum_from_blocks[SIZE: Int = 192](block_lows: FPtr, lows: FPtr, wet_count: IPtr):
+    comptime BLOCKS = (SIZE * SIZE) // 256
+    var member = block_idx.x
+    var t = thread_idx.x
+    var low = D2(3.4e38, 0)
+    for b in range(t, BLOCKS, 256):
+        low = lesser(low, get(block_lows, member * BLOCKS + b))
+    var shared = unsafe_stack_allocation[256, D2, address_space=.SHARED]()
+    shared[t] = low
+    barrier()
+    comptime for stage in range(8):
+        comptime half = 128 >> stage
+        if t < half:
+            shared[t] = lesser(shared[t], shared[t + half])
+        barrier()
+    if t == 0:
+        put(lows, member, shared[0])
+        wet_count[member] = Int32(0)
 
 
 @inline(.always)
@@ -947,3 +984,322 @@ def apply_cdf_radix[SIZE: Int = 192](
     if less(value, get(cutoffs, m)) or equal(get(field, m * PIXELS + px), get(lows, m)):
         value = low_t
     put(matched, m * PIXELS + px, value)
+
+
+def apply_mask_compact_wet[SIZE: Int = 192](
+    field: FPtr, mask: FPtr, lows: FPtr, params: FPtr,
+    wet_count: IPtr, keys: U32Ptr, indices: IPtr, matched: FPtr, count: Int32,
+):
+    """Fused apply_mask + direct dry CDF write + wet-pixel stream compaction for radix sort."""
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    var t = thread_idx.x
+    var m = (block_idx.x * 256) // PIXELS
+    var is_wet = Int32(0)
+    var key = UInt32(0)
+    var px = Int32(0)
+    if i < Int(count) * PIXELS:
+        var low = get(lows, m)
+        var value = dd_add(low, dd_mul(dd_add(get(field, i), -low), get(mask, i)))
+        if less(low, value):
+            put(field, i, value)
+            is_wet = Int32(1)
+            key = f32_to_sortable_u32(value[0])
+            px = Int32(i % PIXELS)
+        else:
+            put(matched, i, get(params + 60, 0))
+    var sw = unsafe_stack_allocation[8, Int32, address_space=.SHARED]()
+    var sbase = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
+    var lane = t & 31
+    var wid = t >> 5
+    var wscan = warp.prefix_sum[exclusive=True](is_wet)
+    if lane == 31:
+        sw[wid] = wscan + is_wet
+    barrier()
+    if wid == 0:
+        var wv = sw[lane] if lane < 8 else Int32(0)
+        var ws = warp.prefix_sum[exclusive=True](wv)
+        if lane < 8:
+            sw[lane] = ws
+        if lane == 7:
+            var block_wet = ws + wv
+            if block_wet > 0:
+                sbase[0] = Atomic.fetch_add(wet_count + m, block_wet)
+            else:
+                sbase[0] = Int32(0)
+    barrier()
+    if is_wet != 0:
+        var dst = m * PIXELS + Int(sbase[0] + wscan + sw[wid])
+        keys[dst] = key
+        indices[dst] = px
+
+
+def radix_hist_wet[SIZE: Int = 192](keys_in: U32Ptr, wet_count: IPtr, tile_hist: U32Ptr, shift: UInt32):
+    comptime TILES = (SIZE * SIZE) // 1024
+    var tile_global = block_idx.x
+    var m = tile_global // TILES
+    var tile_in_m = tile_global % TILES
+    var wc = Int(wet_count[m])
+    var tile_start = tile_in_m * 1024
+    if tile_start >= wc:
+        return
+    var s = unsafe_stack_allocation[256, UInt32, address_space=.SHARED]()
+    var t = thread_idx.x
+    s[t] = 0
+    barrier()
+    var base = tile_global * 1024
+    var rem = wc - tile_start
+    if rem >= 1024:
+        comptime for j in range(4):
+            var k = keys_in[base + t + 256 * j]
+            var digit = Int((k >> shift) & UInt32(0xFF))
+            _ = Atomic.fetch_add(s + digit, UInt32(1))
+    else:
+        comptime for j in range(4):
+            var off = t + 256 * j
+            if off < rem:
+                var k = keys_in[base + off]
+                var digit = Int((k >> shift) & UInt32(0xFF))
+                _ = Atomic.fetch_add(s + digit, UInt32(1))
+    barrier()
+    tile_hist[tile_global * 256 + t] = s[t]
+
+
+def radix_scan_tiles_wet[SIZE: Int = 192](wet_count: IPtr, tile_hist: U32Ptr):
+    comptime TILES = (SIZE * SIZE) // 1024
+    var m = block_idx.x
+    var wc = Int(wet_count[m])
+    if wc == 0:
+        return
+    var ntiles = (wc + 1023) // 1024
+    var b = thread_idx.x
+    var base = m * TILES * 256
+    var sum = UInt32(0)
+    for tile in range(ntiles):
+        var idx = base + tile * 256 + b
+        var c = tile_hist[idx]
+        tile_hist[idx] = sum
+        sum += c
+    var sw = unsafe_stack_allocation[8, UInt32, address_space=.SHARED]()
+    var lane = b & 31
+    var wid = b >> 5
+    var wscan = warp.prefix_sum[exclusive=True](sum)
+    if lane == 31:
+        sw[wid] = wscan + sum
+    barrier()
+    if wid == 0:
+        var wv = sw[lane] if lane < 8 else UInt32(0)
+        var ws = warp.prefix_sum[exclusive=True](wv)
+        if lane < 8:
+            sw[lane] = ws
+    barrier()
+    var bucket_offset = wscan + sw[wid]
+    for tile in range(ntiles):
+        var idx = base + tile * 256 + b
+        tile_hist[idx] += bucket_offset
+
+
+def radix_scatter_wet[SIZE: Int = 192](
+    keys_in: U32Ptr, idx_in: IPtr, wet_count: IPtr,
+    keys_out: U32Ptr, idx_out: IPtr, tile_hist: U32Ptr, shift: UInt32,
+):
+    comptime PIXELS = SIZE * SIZE
+    comptime TILES = PIXELS // 1024
+    var tile_global = block_idx.x
+    var member = tile_global // TILES
+    var tile_in_m = tile_global % TILES
+    var wc = Int(wet_count[member])
+    var tile_start = tile_in_m * 1024
+    if tile_start >= wc:
+        return
+    var t = thread_idx.x
+    var member_base = member * PIXELS
+    var tile_base = tile_global * 1024
+    var rem = wc - tile_start
+
+    var sk0 = unsafe_stack_allocation[1024, UInt32, address_space=.SHARED]()
+    var sk1 = unsafe_stack_allocation[1024, UInt32, address_space=.SHARED]()
+    var si0 = unsafe_stack_allocation[1024, Int32, address_space=.SHARED]()
+    var si1 = unsafe_stack_allocation[1024, Int32, address_space=.SHARED]()
+    var scount = unsafe_stack_allocation[4096, UInt16, address_space=.SHARED]()
+    var sblock = unsafe_stack_allocation[256, UInt16, address_space=.SHARED]()
+    var gbase = unsafe_stack_allocation[256, UInt32, address_space=.SHARED]()
+
+    if rem >= 1024:
+        comptime for j in range(4):
+            var off = t + 256 * j
+            sk0[off] = keys_in[tile_base + off]
+            si0[off] = idx_in[tile_base + off]
+    else:
+        comptime for j in range(4):
+            var off = t + 256 * j
+            if off < rem:
+                sk0[off] = keys_in[tile_base + off]
+                si0[off] = idx_in[tile_base + off]
+            else:
+                sk0[off] = UInt32(0xFFFFFFFF)
+                si0[off] = Int32(-1)
+    gbase[t] = tile_hist[tile_global * 256 + t]
+    barrier()
+
+    comptime for sub in range(2):
+        var sub_shift = shift + UInt32(sub * 4)
+        var c = SIMD[DType.uint16, 16](0)
+        var k0: UInt32; var k1: UInt32; var k2: UInt32; var k3: UInt32
+        var i0: Int32; var i1: Int32; var i2: Int32; var i3: Int32
+        comptime if sub == 0:
+            k0 = sk0[4 * t + 0]; i0 = si0[4 * t + 0]
+            k1 = sk0[4 * t + 1]; i1 = si0[4 * t + 1]
+            k2 = sk0[4 * t + 2]; i2 = si0[4 * t + 2]
+            k3 = sk0[4 * t + 3]; i3 = si0[4 * t + 3]
+        else:
+            k0 = sk1[4 * t + 0]; i0 = si1[4 * t + 0]
+            k1 = sk1[4 * t + 1]; i1 = si1[4 * t + 1]
+            k2 = sk1[4 * t + 2]; i2 = si1[4 * t + 2]
+            k3 = sk1[4 * t + 3]; i3 = si1[4 * t + 3]
+        var d0 = Int((k0 >> sub_shift) & UInt32(15))
+        var d1 = Int((k1 >> sub_shift) & UInt32(15))
+        var d2 = Int((k2 >> sub_shift) & UInt32(15))
+        var d3 = Int((k3 >> sub_shift) & UInt32(15))
+        c[d0] += 1; c[d1] += 1; c[d2] += 1; c[d3] += 1
+        comptime for b in range(16):
+            scount[b * 256 + t] = c[b]
+        barrier()
+        var my_sum = UInt32(0)
+        comptime for j in range(16):
+            my_sum += UInt32(scount[16 * t + j])
+        var sw = unsafe_stack_allocation[8, UInt32, address_space=.SHARED]()
+        var lane = t & 31
+        var wid = t >> 5
+        var wscan = warp.prefix_sum[exclusive=True](my_sum)
+        if lane == 31:
+            sw[wid] = wscan + my_sum
+        barrier()
+        if wid == 0:
+            var wv = sw[lane] if lane < 8 else UInt32(0)
+            var ws = warp.prefix_sum[exclusive=True](wv)
+            if lane < 8:
+                sw[lane] = ws
+        barrier()
+        var run = UInt16(wscan + sw[wid])
+        comptime for j in range(16):
+            var v = scount[16 * t + j]
+            scount[16 * t + j] = run
+            run += v
+        barrier()
+        var p0 = Int(scount[d0 * 256 + t]); scount[d0 * 256 + t] = UInt16(p0 + 1)
+        var p1 = Int(scount[d1 * 256 + t]); scount[d1 * 256 + t] = UInt16(p1 + 1)
+        var p2 = Int(scount[d2 * 256 + t]); scount[d2 * 256 + t] = UInt16(p2 + 1)
+        var p3 = Int(scount[d3 * 256 + t]); scount[d3 * 256 + t] = UInt16(p3 + 1)
+        comptime if sub == 0:
+            sk1[p0] = k0; si1[p0] = i0
+            sk1[p1] = k1; si1[p1] = i1
+            sk1[p2] = k2; si1[p2] = i2
+            sk1[p3] = k3; si1[p3] = i3
+        else:
+            sk0[p0] = k0; si0[p0] = i0
+            sk0[p1] = k1; si0[p1] = i1
+            sk0[p2] = k2; si0[p2] = i2
+            sk0[p3] = k3; si0[p3] = i3
+        barrier()
+
+    comptime for j in range(4):
+        var idx = t + 256 * j
+        var d = Int((sk0[idx] >> shift) & UInt32(0xFF))
+        if idx == 0 or d != Int((sk0[idx - 1] >> shift) & UInt32(0xFF)):
+            sblock[d] = UInt16(idx)
+    barrier()
+
+    comptime for j in range(4):
+        var idx = t + 256 * j
+        var ix = si0[idx]
+        if ix >= 0:
+            var k = sk0[idx]
+            var d = Int((k >> shift) & UInt32(0xFF))
+            var dst = member_base + Int(gbase[d]) + (idx - Int(sblock[d]))
+            keys_out[dst] = k
+            idx_out[dst] = ix
+
+
+def radix_fixup_ties_wet[SIZE: Int = 192](
+    field: FPtr, keys: U32Ptr, indices: IPtr, wet_count: IPtr, total: Int32,
+):
+    """Exact (lo, idx) ordering for any rare wet pixels sharing identical float32 hi."""
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    if i >= Int(total):
+        return
+    var m = i // PIXELS
+    var r = i % PIXELS
+    var wc = Int(wet_count[m])
+    if r >= wc:
+        return
+    var k = keys[i]
+    if r > 0 and keys[i - 1] == k:
+        return
+    if r + 1 >= wc or keys[i + 1] != k:
+        return
+    var base = m * PIXELS
+    var end = r + 2
+    while end < wc and keys[base + end] == k:
+        end += 1
+    for a in range(r + 1, end):
+        var ix = indices[base + a]
+        var lo = field[2 * (base + Int(ix)) + 1]
+        var b = a - 1
+        while b >= r:
+            var bix = indices[base + b]
+            var blo = field[2 * (base + Int(bix)) + 1]
+            if blo > lo or (blo == lo and bix > ix):
+                indices[base + b + 1] = bix
+                b -= 1
+            else:
+                break
+        indices[base + b + 1] = ix
+
+
+def prepare_cdf_wet[SIZE: Int](wet_count: IPtr, params: FPtr, cutoffs: FPtr, count: Int32):
+    comptime PIXELS = SIZE * SIZE
+    var m = global_idx.x
+    if m < Int(count):
+        var target = params + 60
+        var low = get(target, 0)
+        var cutoff = low
+        var wet = Int(wet_count[m])
+        var dry_m = PIXELS - wet
+        var a = 0
+        var b = PIXELS
+        while a < b:
+            var mid = (a + b) // 2
+            if not less(low, get(target, mid)):
+                a = mid + 1
+            else:
+                b = mid
+        if PIXELS - a > wet:
+            var r = dd_mul(dd_div(D2(Float32(dry_m), 0), D2(Float32(PIXELS), 0)), D2(Float32(PIXELS - 1), 0))
+            var index = dd_floor(r)
+            var fraction = dd_add(r, -D2(Float32(index), 0))
+            cutoff = dd_add(dd_mul(get(target, index), dd_add(D2(1, 0), -fraction)), dd_mul(get(target, min(index + 1, PIXELS - 1)), fraction))
+        put(cutoffs, m, cutoff)
+
+
+def apply_cdf_wet[SIZE: Int = 192](
+    indices: IPtr, wet_count: IPtr, params: FPtr, cutoffs: FPtr,
+    matched: FPtr, count: Int32,
+):
+    comptime PIXELS = SIZE * SIZE
+    var i = global_idx.x
+    if i >= Int(count) * PIXELS:
+        return
+    var m = i // PIXELS
+    var r = i % PIXELS
+    var wc = Int(wet_count[m])
+    if r >= wc:
+        return
+    var rank = (PIXELS - wc) + r
+    var target = params + 60
+    var low_t = get(target, 0)
+    var value = get(target, rank)
+    if less(value, get(cutoffs, m)):
+        value = low_t
+    put(matched, m * PIXELS + Int(indices[i]), value)

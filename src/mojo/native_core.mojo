@@ -20,7 +20,7 @@ from native_rng import MT19937
 from native_config import RuntimeOptions
 from native_fields import (
     IndexPtr, U64Ptr, I32Ptr, sum_values, sum_sq_diff, sum_and_sumsq, normalize, normalize_into, statistics,
-    minimum, align, advect, advect_perturbed, dilated_mask, sort_indices, probability_match,
+    minimum, align, advect, advect_interleaved, advect_perturbed, dilated_mask, sort_indices, probability_match,
     probability_match_fast, float64_to_sortable_u64, radix_sort_pairs,
 )
 
@@ -326,13 +326,26 @@ struct Model[SIZE: Int = 192](Movable):
 
         var nf_ptr = data(self.noise_filter)
         var cf_ptr = data(self.combined_filters)
-        for i in range(Self.FREQUENCIES):
-            var re = (fs_ptr[unsafe_offset=2 * i] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i]) / 3.0
-            var im = (fs_ptr[unsafe_offset=2 * i + 1] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i + 1] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i + 1]) / 3.0
-            var nf = sqrt(re * re + im * im)
-            nf_ptr[unsafe_offset=i] = nf
-            for level in range(LEVELS):
-                cf_ptr[unsafe_offset=level * Self.FREQUENCIES + i] = nf * wptr[unsafe_offset=level * Self.FREQUENCIES + i]
+        if num_w > 1 and Self.N >= 192:
+            def build_filters_row(y: Int) {imm}:
+                var row_base = y * (Self.N // 2 + 1)
+                for x in range(Self.N // 2 + 1):
+                    var i = row_base + x
+                    var re = (fs_ptr[unsafe_offset=2 * i] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i]) / 3.0
+                    var im = (fs_ptr[unsafe_offset=2 * i + 1] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i + 1] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i + 1]) / 3.0
+                    var nf = sqrt(re * re + im * im)
+                    nf_ptr[unsafe_offset=i] = nf
+                    comptime for level in range(LEVELS):
+                        cf_ptr[unsafe_offset=level * Self.FREQUENCIES + i] = nf * wptr[unsafe_offset=level * Self.FREQUENCIES + i]
+            parallelize(build_filters_row, Self.N, min(num_w, Self.N))
+        else:
+            for i in range(Self.FREQUENCIES):
+                var re = (fs_ptr[unsafe_offset=2 * i] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i]) / 3.0
+                var im = (fs_ptr[unsafe_offset=2 * i + 1] + fs_ptr[unsafe_offset=2 * Self.FREQUENCIES + 2 * i + 1] + fs_ptr[unsafe_offset=4 * Self.FREQUENCIES + 2 * i + 1]) / 3.0
+                var nf = sqrt(re * re + im * im)
+                nf_ptr[unsafe_offset=i] = nf
+                for level in range(LEVELS):
+                    cf_ptr[unsafe_offset=level * Self.FREQUENCIES + i] = nf * wptr[unsafe_offset=level * Self.FREQUENCIES + i]
 
         var coeff_ptr = data(self.coefficients)
         var init_ptr = data(self.initial)
@@ -525,6 +538,8 @@ def simulate_member_ws[SIZE: Int = 192](
             t_noise_fft += now - t_start
             t_start = now
         var low = Float64(1e300)
+        var old_slot = lead & 1
+        var rec_slot = 1 - old_slot
         for level in range(LEVELS):
             var wptr = combined_filters + level * FREQUENCIES
             var k = 0
@@ -540,7 +555,7 @@ def simulate_member_ws[SIZE: Int = 192](
                 fc[unsafe_offset=2 * k + 1] = sp[unsafe_offset=2 * k + 1] * w
                 k += 1
             ws.fft.inverse_unscaled()
-            # Single-pass sum + sum_sq, then fused normalize + AR(2) evolve + recompose into fld
+            # Single-pass sum + sum_sq, then fused normalize + AR(2) evolve (ping-pong state) + recompose
             var n_sum, n_sumsq = sum_and_sumsq(fr, PIXELS)
             comptime INV_PIXELS = 1.0 / Float64(PIXELS)
             var n_mean = n_sum * INV_PIXELS
@@ -552,16 +567,15 @@ def simulate_member_ws[SIZE: Int = 192](
             var nm_v = SIMD[DType.float64, 4](n_mean)
             var dev_v = SIMD[DType.float64, 4](deviations[unsafe_offset=level])
             var mean_v = SIMD[DType.float64, 4](means[unsafe_offset=level])
-            var old_ptr = state_ptr + level * PIXELS
-            var rec_ptr = state_ptr + (LEVELS + level) * PIXELS
+            var old_ptr = state_ptr + (old_slot * LEVELS + level) * PIXELS
+            var rec_ptr = state_ptr + (rec_slot * LEVELS + level) * PIXELS
             if level == 0:
                 var p = 0
                 while p <= PIXELS - 4:
                     var recent = rec_ptr.unsafe_load[width=4](p)
                     var n_val = fr.unsafe_load[width=4](p) - nm_v
                     var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
-                    old_ptr.unsafe_store[width=4](p, recent)
-                    rec_ptr.unsafe_store[width=4](p, val)
+                    old_ptr.unsafe_store[width=4](p, val)
                     fld.unsafe_store[width=4](p, val * dev_v + mean_v)
                     p += 4
             elif level == LEVELS - 1:
@@ -571,8 +585,7 @@ def simulate_member_ws[SIZE: Int = 192](
                     var recent = rec_ptr.unsafe_load[width=4](p)
                     var n_val = fr.unsafe_load[width=4](p) - nm_v
                     var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
-                    old_ptr.unsafe_store[width=4](p, recent)
-                    rec_ptr.unsafe_store[width=4](p, val)
+                    old_ptr.unsafe_store[width=4](p, val)
                     var acc = fld.unsafe_load[width=4](p) + (val * dev_v + mean_v)
                     fld.unsafe_store[width=4](p, acc)
                     low_v = min(low_v, acc)
@@ -584,8 +597,7 @@ def simulate_member_ws[SIZE: Int = 192](
                     var recent = rec_ptr.unsafe_load[width=4](p)
                     var n_val = fr.unsafe_load[width=4](p) - nm_v
                     var val = p0_v * recent + p1_v * old_ptr.unsafe_load[width=4](p) + pe_v * n_val
-                    old_ptr.unsafe_store[width=4](p, recent)
-                    rec_ptr.unsafe_store[width=4](p, val)
+                    old_ptr.unsafe_store[width=4](p, val)
                     fld.unsafe_store[width=4](p, fld.unsafe_load[width=4](p) + (val * dev_v + mean_v))
                     p += 4
         comptime if CPU_PROFILE:
@@ -620,23 +632,20 @@ def simulate_member_ws[SIZE: Int = 192](
         var across = (5.76 * pow(minutes, 0.31) - 2.72) * eps_perp * inv_vel_scale
         var along_v = SIMD[DType.float64, 4](along)
         var across_v = SIMD[DType.float64, 4](across)
-        var pv_y = pv + PIXELS
         var vel_y = velocity + PIXELS
         var dir_y = direction + PIXELS
         var iv = 0
         while iv <= PIXELS - 4:
             var vx = direction.unsafe_load[width=4](iv)
             var vy = dir_y.unsafe_load[width=4](iv)
-            pv.unsafe_store[width=4](iv, velocity.unsafe_load[width=4](iv) + (along_v * vx - across_v * vy))
-            pv_y.unsafe_store[width=4](iv, vel_y.unsafe_load[width=4](iv) + (along_v * vy + across_v * vx))
+            var px = velocity.unsafe_load[width=4](iv) + (along_v * vx - across_v * vy)
+            var py = vel_y.unsafe_load[width=4](iv) + (along_v * vy + across_v * vx)
+            pv.unsafe_store[width=2](2 * iv, SIMD[DType.float64, 2](px[0], py[0]))
+            pv.unsafe_store[width=2](2 * (iv + 1), SIMD[DType.float64, 2](px[1], py[1]))
+            pv.unsafe_store[width=2](2 * (iv + 2), SIMD[DType.float64, 2](px[2], py[2]))
+            pv.unsafe_store[width=2](2 * (iv + 3), SIMD[DType.float64, 2](px[3], py[3]))
             iv += 4
-        while iv < PIXELS:
-            var vx = direction[unsafe_offset=iv]
-            var vy = dir_y[unsafe_offset=iv]
-            pv[unsafe_offset=iv] = velocity[unsafe_offset=iv] + (along * vx - across * vy)
-            pv_y[unsafe_offset=iv] = vel_y[unsafe_offset=iv] + (along * vy + across * vx)
-            iv += 1
-        advect[SIZE](mtd, pv, disp_ptr, lead == 0, output + lead * PIXELS)
+        advect_interleaved[SIZE](mtd, pv, disp_ptr, lead == 0, output + lead * PIXELS)
         comptime if CPU_PROFILE:
             var now = perf_counter_ns()
             t_advect += now - t_start

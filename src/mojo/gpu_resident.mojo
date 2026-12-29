@@ -23,18 +23,21 @@ from gpu_model import GpuModel
 from gpu_core import steps_forecast_native, steps_forecast_gpu, steps_gpu_model_probe
 from gpu_noise import (
     GpuNoise, F32Ptr, normalize_cascades, normalize_cascades_paired, cascade_stats_paired,
-    apply_filters, apply_filters_paired, apply_filters_paired_members,
-    apply_filters_paired_members_3x, release_buffer,
+    cascade_stats_paired_2x, apply_filters, apply_filters_paired, apply_filters_paired_members,
+    apply_filters_paired_members_3x, apply_filters_paired_members_2x3, release_buffer,
 )
 from gpu_fft import fft_axis, enqueue_fft_2d
 from gpu_profile import StageTimer
 
 from gpu_fields import (
     PARAM_TARGET, PARAM_DIRECTION, PARAM_VELOCITY, PARAM_EPS,
-    initialize_members, evolve, evolve_paired, field_minimum, field_minimum_zero_dry, apply_mask, count_dry,
+    initialize_members, evolve, evolve_paired, field_minimum, field_minimum_zero_dry,
+    field_minimum_from_blocks, apply_mask, count_dry,
     local_sort, merge_sort, merge_sorted_tiles, cdf_match, prepare_cdf, apply_cdf,
     radix_init, radix_hist, radix_scan_tiles, radix_scatter, radix_fixup_ties, apply_cdf_radix,
     apply_mask_radix_init, apply_mask_radix_init_dry, perturb_scaled, advection_fused,
+    apply_mask_compact_wet, radix_hist_wet, radix_scan_tiles_wet, radix_scatter_wet,
+    radix_fixup_ties_wet, prepare_cdf_wet, apply_cdf_wet,
     mask_rows, mask_rows_coalesced, mask_columns, perturb, advection, copy_eps,
 )
 
@@ -98,6 +101,7 @@ struct GpuResidentWorkspace[SIZE: Int](Movable):
     var distance: DeviceBuffer[DType.int32]
     var displacement: DeviceBuffer[DType.float32]
     var cascade_stats: DeviceBuffer[DType.float32]
+    var block_lows: DeviceBuffer[DType.float32]
     var lows: DeviceBuffer[DType.float32]
     var dry: DeviceBuffer[DType.int32]
     var cutoffs: DeviceBuffer[DType.float32]
@@ -134,6 +138,7 @@ struct GpuResidentWorkspace[SIZE: Int](Movable):
         self.distance = self.gpu.context.enqueue_create_buffer[DType.int32](members * Self.PIXELS)
         self.displacement = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members * Self.PIXELS)
         self.cascade_stats = self.gpu.context.enqueue_create_buffer[DType.float32](4 * members * LEVELS)
+        self.block_lows = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members * (Self.PIXELS // 256))
         self.lows = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members)
         self.dry = self.gpu.context.enqueue_create_buffer[DType.int32](members)
         self.cutoffs = self.gpu.context.enqueue_create_buffer[DType.float32](2 * members)
@@ -355,7 +360,7 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             timer.mark(gpu.context, 2)
             comptime PAIRS = LEVELS // 2
             if paired_fwd:
-                gpu.context.enqueue_function[apply_filters_paired_members_3x[SIZE]](gpu.spectrum, gpu.filters, gpu.frequency, Int32(total), grid_dim=(total + 255) // 256, block_dim=256)
+                gpu.context.enqueue_function[apply_filters_paired_members_2x3[SIZE]](gpu.spectrum, gpu.filters, gpu.frequency, Int32(total // 2), grid_dim=(total // 2 + 255) // 256, block_dim=256)
             else:
                 gpu.context.enqueue_function[apply_filters_paired[SIZE]](gpu.spectrum, gpu.filters, gpu.frequency, Int32(total * PAIRS), grid_dim=(total * PAIRS + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 3)
@@ -363,24 +368,24 @@ def forecast_resident[SIZE: Int, GPU_RNG: Bool, GPU_MODEL: Bool = False, GPU_SEE
             timer.mark(gpu.context, 4)
             gpu.context.enqueue_function[cascade_stats_paired[SIZE]](gpu.cascades, ws.cascade_stats, grid_dim=members * LEVELS, block_dim=256)
             timer.mark(gpu.context, 5)
-            gpu.context.enqueue_function[evolve_paired[SIZE]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
-            gpu.context.enqueue_function[field_minimum_zero_dry[SIZE]](ws.field, ws.lows, ws.dry, grid_dim=members, block_dim=256)
-            gpu.context.enqueue_function[apply_mask_radix_init_dry[SIZE]](ws.field, ws.mask, ws.lows, ws.dry, ws.keys0, ws.indices0, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[evolve_paired[SIZE]](ws.state, gpu.cascades, ws.cascade_stats, ws.params_gpu, ws.field, ws.block_lows, Int32(lead), Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[field_minimum_from_blocks[SIZE]](ws.block_lows, ws.lows, ws.dry, grid_dim=members, block_dim=256)
+            gpu.context.enqueue_function[apply_mask_compact_wet[SIZE]](ws.field, ws.mask, ws.lows, ws.params_gpu, ws.dry, ws.keys0, ws.indices0, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 6)
             comptime for rpass in range(4):
                 comptime shift = UInt32(rpass * 8)
                 comptime if rpass % 2 == 0:
-                    gpu.context.enqueue_function[radix_hist[SIZE]](ws.keys0, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
-                    gpu.context.enqueue_function[radix_scan_tiles[SIZE]](ws.tile_hist, grid_dim=members, block_dim=256)
-                    gpu.context.enqueue_function[radix_scatter[SIZE]](ws.keys0, ws.indices0, ws.keys1, ws.indices1, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+                    gpu.context.enqueue_function[radix_hist_wet[SIZE]](ws.keys0, ws.dry, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+                    gpu.context.enqueue_function[radix_scan_tiles_wet[SIZE]](ws.dry, ws.tile_hist, grid_dim=members, block_dim=256)
+                    gpu.context.enqueue_function[radix_scatter_wet[SIZE]](ws.keys0, ws.indices0, ws.dry, ws.keys1, ws.indices1, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
                 else:
-                    gpu.context.enqueue_function[radix_hist[SIZE]](ws.keys1, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
-                    gpu.context.enqueue_function[radix_scan_tiles[SIZE]](ws.tile_hist, grid_dim=members, block_dim=256)
-                    gpu.context.enqueue_function[radix_scatter[SIZE]](ws.keys1, ws.indices1, ws.keys0, ws.indices0, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
-            gpu.context.enqueue_function[radix_fixup_ties[SIZE]](ws.field, ws.keys0, ws.indices0, ws.lows, Int32(total), grid_dim=(total + 255) // 256, block_dim=256)
+                    gpu.context.enqueue_function[radix_hist_wet[SIZE]](ws.keys1, ws.dry, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+                    gpu.context.enqueue_function[radix_scan_tiles_wet[SIZE]](ws.dry, ws.tile_hist, grid_dim=members, block_dim=256)
+                    gpu.context.enqueue_function[radix_scatter_wet[SIZE]](ws.keys1, ws.indices1, ws.dry, ws.keys0, ws.indices0, ws.tile_hist, shift, grid_dim=total // 1024, block_dim=256)
+            gpu.context.enqueue_function[radix_fixup_ties_wet[SIZE]](ws.field, ws.keys0, ws.indices0, ws.dry, Int32(total), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 7)
-            gpu.context.enqueue_function[prepare_cdf[SIZE]](ws.dry, ws.params_gpu, ws.cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
-            gpu.context.enqueue_function[apply_cdf_radix[SIZE]](ws.field, ws.indices0, ws.lows, ws.params_gpu, ws.cutoffs, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
+            gpu.context.enqueue_function[prepare_cdf_wet[SIZE]](ws.dry, ws.params_gpu, ws.cutoffs, Int32(members), grid_dim=(members + 127) // 128, block_dim=128)
+            gpu.context.enqueue_function[apply_cdf_wet[SIZE]](ws.indices0, ws.dry, ws.params_gpu, ws.cutoffs, ws.matched, Int32(members), grid_dim=(total + 255) // 256, block_dim=256)
             timer.mark(gpu.context, 8)
             gpu.context.enqueue_function[mask_rows_coalesced[SIZE]](ws.matched, ws.distance, Float32(options.precip_thr), Float32(options.precip_thr - Float64(Float32(options.precip_thr))), grid_dim=members * (N // 16), block_dim=256)
             gpu.context.enqueue_function[mask_columns[SIZE]](ws.distance, ws.mask, Int32(options.mask_radius()), grid_dim=members * N // 64, block_dim=64)

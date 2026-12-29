@@ -340,6 +340,229 @@ def advect_perturbed[SIZE: Int = 192](
                 output[unsafe_offset=i] = bilinear[SIZE](source, x + dx, y + dy, False, outside)
 
 
+@inline(.always)
+def bilinear_interleaved_nearest[SIZE: Int = 192](
+    pv: F64Ptr, x: Float64, y: Float64
+) -> SIMD[DType.float64, 2]:
+    comptime N = SIZE
+    comptime N_F = Float64(N - 1)
+    var xx = max(0.0, min(N_F, x))
+    var yy = max(0.0, min(N_F, y))
+    var ix = Int(floor(xx))
+    var iy = Int(floor(yy))
+    var ix1 = min(ix + 1, N - 1)
+    var iy1 = min(iy + 1, N - 1)
+    var fx = xx - Float64(ix)
+    var fy = yy - Float64(iy)
+    var rx = 1.0 - fx
+    var ry = 1.0 - fy
+    var w00 = SIMD[DType.float64, 2](ry * rx)
+    var w01 = SIMD[DType.float64, 2](ry * fx)
+    var w10 = SIMD[DType.float64, 2](fy * rx)
+    var w11 = SIMD[DType.float64, 2](fy * fx)
+    var row0 = iy * N
+    var row1 = iy1 * N
+    return (
+        pv.unsafe_load[width=2](2 * (row0 + ix)) * w00
+        + pv.unsafe_load[width=2](2 * (row0 + ix1)) * w01
+        + pv.unsafe_load[width=2](2 * (row1 + ix)) * w10
+        + pv.unsafe_load[width=2](2 * (row1 + ix1)) * w11
+    )
+
+
+def advect_interleaved[SIZE: Int = 192](
+    source: F64Ptr, pv: F64Ptr, displacement: F64Ptr, first: Bool, output: F64Ptr,
+):
+    """Advect using interleaved [vx, vy] velocity pairs (128-bit NEON loads) and 4-wide SIMD coords."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    comptime N_F = Float64(N - 1)
+    comptime Z4 = SIMD[DType.float64, 4](0.0)
+    comptime NF4 = SIMD[DType.float64, 4](N_F)
+    comptime HALF4 = SIMD[DType.float64, 4](0.5)
+    comptime ONE4 = SIMD[DType.float64, 4](1.0)
+    comptime X_OFF = SIMD[DType.float64, 4](0.0, 1.0, 2.0, 3.0)
+    var outside = nan[DType.float64]()
+    var disp_y = displacement + PIXELS
+    if first:
+        for iy in range(N):
+            var yv = SIMD[DType.float64, 4](Float64(iy))
+            var row = iy * N
+            var ix = 0
+            while ix <= N - 4:
+                var i = row + ix
+                var xv = SIMD[DType.float64, 4](Float64(ix)) + X_OFF
+                var v0 = pv.unsafe_load[width=2](2 * i)
+                var v1 = pv.unsafe_load[width=2](2 * (i + 1))
+                var v2 = pv.unsafe_load[width=2](2 * (i + 2))
+                var v3 = pv.unsafe_load[width=2](2 * (i + 3))
+                var vx = SIMD[DType.float64, 4](v0[0], v1[0], v2[0], v3[0])
+                var vy = SIMD[DType.float64, 4](v0[1], v1[1], v2[1], v3[1])
+                var hx = max(Z4, min(NF4, xv - vx * HALF4))
+                var hy = max(Z4, min(NF4, yv - vy * HALF4))
+                var hix = floor(hx)
+                var hiy = floor(hy)
+                var hfx = hx - hix
+                var hfy = hy - hiy
+                var hrx = ONE4 - hfx
+                var hry = ONE4 - hfy
+                var hw00 = hry * hrx
+                var hw01 = hry * hfx
+                var hw10 = hfy * hrx
+                var hw11 = hfy * hfx
+                var dx = SIMD[DType.float64, 4](0.0)
+                var dy = SIMD[DType.float64, 4](0.0)
+                comptime for lane in range(4):
+                    var cix = Int(hix[lane])
+                    var ciy = Int(hiy[lane])
+                    var cix1 = min(cix + 1, N - 1)
+                    var ciy1 = min(ciy + 1, N - 1)
+                    var r0 = ciy * N
+                    var r1 = ciy1 * N
+                    var dv = (
+                        pv.unsafe_load[width=2](2 * (r0 + cix)) * SIMD[DType.float64, 2](hw00[lane])
+                        + pv.unsafe_load[width=2](2 * (r0 + cix1)) * SIMD[DType.float64, 2](hw01[lane])
+                        + pv.unsafe_load[width=2](2 * (r1 + cix)) * SIMD[DType.float64, 2](hw10[lane])
+                        + pv.unsafe_load[width=2](2 * (r1 + cix1)) * SIMD[DType.float64, 2](hw11[lane])
+                    )
+                    dx[lane] = -dv[0]
+                    dy[lane] = -dv[1]
+                displacement.unsafe_store[width=4](i, dx)
+                disp_y.unsafe_store[width=4](i, dy)
+                var sx = xv + dx
+                var sy = yv + dy
+                var out_v = SIMD[DType.float64, 4](outside)
+                var inb = sx.ge(Z4) & sy.ge(Z4) & sx.le(NF4) & sy.le(NF4)
+                var csx = max(Z4, min(NF4, sx))
+                var csy = max(Z4, min(NF4, sy))
+                var six = floor(csx)
+                var siy = floor(csy)
+                var sfx = csx - six
+                var sfy = csy - siy
+                var srx = ONE4 - sfx
+                var sry = ONE4 - sfy
+                var sw00 = sry * srx
+                var sw01 = sry * sfx
+                var sw10 = sfy * srx
+                var sw11 = sfy * sfx
+                comptime for lane in range(4):
+                    if inb[lane]:
+                        var cix = Int(six[lane])
+                        var ciy = Int(siy[lane])
+                        var cix1 = min(cix + 1, N - 1)
+                        var ciy1 = min(ciy + 1, N - 1)
+                        var r0 = ciy * N
+                        var r1 = ciy1 * N
+                        out_v[lane] = (
+                            source[unsafe_offset=r0 + cix] * sw00[lane]
+                            + source[unsafe_offset=r0 + cix1] * sw01[lane]
+                            + source[unsafe_offset=r1 + cix] * sw10[lane]
+                            + source[unsafe_offset=r1 + cix1] * sw11[lane]
+                        )
+                output.unsafe_store[width=4](i, out_v)
+                ix += 4
+    else:
+        for iy in range(N):
+            var yv = SIMD[DType.float64, 4](Float64(iy))
+            var row = iy * N
+            var ix = 0
+            while ix <= N - 4:
+                var i = row + ix
+                var xv = SIMD[DType.float64, 4](Float64(ix)) + X_OFF
+                var dx = displacement.unsafe_load[width=4](i)
+                var dy = disp_y.unsafe_load[width=4](i)
+                var px = max(Z4, min(NF4, xv + dx))
+                var py = max(Z4, min(NF4, yv + dy))
+                var pix = floor(px)
+                var piy = floor(py)
+                var pfx = px - pix
+                var pfy = py - piy
+                var prx = ONE4 - pfx
+                var pry = ONE4 - pfy
+                var pw00 = pry * prx
+                var pw01 = pry * pfx
+                var pw10 = pfy * prx
+                var pw11 = pfy * pfx
+                var vx = SIMD[DType.float64, 4](0.0)
+                var vy = SIMD[DType.float64, 4](0.0)
+                comptime for lane in range(4):
+                    var cix = Int(pix[lane])
+                    var ciy = Int(piy[lane])
+                    var cix1 = min(cix + 1, N - 1)
+                    var ciy1 = min(ciy + 1, N - 1)
+                    var r0 = ciy * N
+                    var r1 = ciy1 * N
+                    var v = (
+                        pv.unsafe_load[width=2](2 * (r0 + cix)) * SIMD[DType.float64, 2](pw00[lane])
+                        + pv.unsafe_load[width=2](2 * (r0 + cix1)) * SIMD[DType.float64, 2](pw01[lane])
+                        + pv.unsafe_load[width=2](2 * (r1 + cix)) * SIMD[DType.float64, 2](pw10[lane])
+                        + pv.unsafe_load[width=2](2 * (r1 + cix1)) * SIMD[DType.float64, 2](pw11[lane])
+                    )
+                    vx[lane] = v[0]
+                    vy[lane] = v[1]
+                var hx = max(Z4, min(NF4, xv + (dx - vx * HALF4)))
+                var hy = max(Z4, min(NF4, yv + (dy - vy * HALF4)))
+                var hix = floor(hx)
+                var hiy = floor(hy)
+                var hfx = hx - hix
+                var hfy = hy - hiy
+                var hrx = ONE4 - hfx
+                var hry = ONE4 - hfy
+                var hw00 = hry * hrx
+                var hw01 = hry * hfx
+                var hw10 = hfy * hrx
+                var hw11 = hfy * hfx
+                comptime for lane in range(4):
+                    var cix = Int(hix[lane])
+                    var ciy = Int(hiy[lane])
+                    var cix1 = min(cix + 1, N - 1)
+                    var ciy1 = min(ciy + 1, N - 1)
+                    var r0 = ciy * N
+                    var r1 = ciy1 * N
+                    var dv = (
+                        pv.unsafe_load[width=2](2 * (r0 + cix)) * SIMD[DType.float64, 2](hw00[lane])
+                        + pv.unsafe_load[width=2](2 * (r0 + cix1)) * SIMD[DType.float64, 2](hw01[lane])
+                        + pv.unsafe_load[width=2](2 * (r1 + cix)) * SIMD[DType.float64, 2](hw10[lane])
+                        + pv.unsafe_load[width=2](2 * (r1 + cix1)) * SIMD[DType.float64, 2](hw11[lane])
+                    )
+                    dx[lane] -= dv[0]
+                    dy[lane] -= dv[1]
+                displacement.unsafe_store[width=4](i, dx)
+                disp_y.unsafe_store[width=4](i, dy)
+                var sx = xv + dx
+                var sy = yv + dy
+                var out_v = SIMD[DType.float64, 4](outside)
+                var inb = sx.ge(Z4) & sy.ge(Z4) & sx.le(NF4) & sy.le(NF4)
+                var csx = max(Z4, min(NF4, sx))
+                var csy = max(Z4, min(NF4, sy))
+                var six = floor(csx)
+                var siy = floor(csy)
+                var sfx = csx - six
+                var sfy = csy - siy
+                var srx = ONE4 - sfx
+                var sry = ONE4 - sfy
+                var sw00 = sry * srx
+                var sw01 = sry * sfx
+                var sw10 = sfy * srx
+                var sw11 = sfy * sfx
+                comptime for lane in range(4):
+                    if inb[lane]:
+                        var cix = Int(six[lane])
+                        var ciy = Int(siy[lane])
+                        var cix1 = min(cix + 1, N - 1)
+                        var ciy1 = min(ciy + 1, N - 1)
+                        var r0 = ciy * N
+                        var r1 = ciy1 * N
+                        out_v[lane] = (
+                            source[unsafe_offset=r0 + cix] * sw00[lane]
+                            + source[unsafe_offset=r0 + cix1] * sw01[lane]
+                            + source[unsafe_offset=r1 + cix] * sw10[lane]
+                            + source[unsafe_offset=r1 + cix1] * sw11[lane]
+                        )
+                output.unsafe_store[width=4](i, out_v)
+                ix += 4
+
+
 def advect[SIZE: Int = 192](source: F64Ptr, velocity: F64Ptr, displacement: F64Ptr, first: Bool, output: F64Ptr):
     comptime N = SIZE
     comptime PIXELS = SIZE * SIZE

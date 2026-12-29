@@ -248,15 +248,15 @@ def fft_cols_512[INV: Bool](
     output: MutPointer[Float32, MutAnyOrigin],
     twiddles: MutPointer[Float32, MutAnyOrigin],
 ):
-    """Coalesced 512-point column FFT: 2 adjacent columns per threadgroup (block_dim=128, 16 KiB shared), Stockham Radix-8."""
+    """Coalesced 512-point column FFT: 4 adjacent columns per threadgroup (block_dim=256, 32 KiB shared), Stockham Radix-8."""
     var tid = thread_idx.x
-    var col_local = tid & 1
-    var t = tid >> 1
-    var col_group = block_idx.x % 256
-    var batch = block_idx.x // 256
-    var col = col_group * 2 + col_local
+    var col_local = tid & 3
+    var t = tid >> 2
+    var col_group = block_idx.x % 128
+    var batch = block_idx.x // 128
+    var col = col_group * 4 + col_local
     var base = batch * (512 * 512) + col
-    var shared = unsafe_stack_allocation[1024, C4, address_space=.SHARED]()
+    var shared = unsafe_stack_allocation[2048, C4, address_space=.SHARED]()
 
     # Stage 0: L = 1, stride = 64
     var a0 = load_complex(source, base + (0 + t) * 512)
@@ -270,49 +270,49 @@ def fft_cols_512[INV: Bool](
     var y0 = C4(0); var y1 = C4(0); var y2 = C4(0); var y3 = C4(0)
     var y4 = C4(0); var y5 = C4(0); var y6 = C4(0); var y7 = C4(0)
     dft8[INV](a0, a1, a2, a3, a4, a5, a6, a7, y0, y1, y2, y3, y4, y5, y6, y7)
-    shared[(8 * t + 0) * 2 + col_local] = y0
-    shared[(8 * t + 1) * 2 + col_local] = y1
-    shared[(8 * t + 2) * 2 + col_local] = y2
-    shared[(8 * t + 3) * 2 + col_local] = y3
-    shared[(8 * t + 4) * 2 + col_local] = y4
-    shared[(8 * t + 5) * 2 + col_local] = y5
-    shared[(8 * t + 6) * 2 + col_local] = y6
-    shared[(8 * t + 7) * 2 + col_local] = y7
+    shared[(8 * t + 0) * 4 + col_local] = y0
+    shared[(8 * t + 1) * 4 + col_local] = y1
+    shared[(8 * t + 2) * 4 + col_local] = y2
+    shared[(8 * t + 3) * 4 + col_local] = y3
+    shared[(8 * t + 4) * 4 + col_local] = y4
+    shared[(8 * t + 5) * 4 + col_local] = y5
+    shared[(8 * t + 6) * 4 + col_local] = y6
+    shared[(8 * t + 7) * 4 + col_local] = y7
     barrier()
 
     # Stage 1: L = 8
     var j1 = t & 7
     var k1 = t >> 3
-    a0 = shared[(0 + t) * 2 + col_local]
-    a1 = complex_mul(shared[(64 + t) * 2 + col_local], load_complex(twiddles, 1 * j1 * 8))
-    a2 = complex_mul(shared[(128 + t) * 2 + col_local], load_complex(twiddles, 2 * j1 * 8))
-    a3 = complex_mul(shared[(192 + t) * 2 + col_local], load_complex(twiddles, 3 * j1 * 8))
-    a4 = complex_mul(shared[(256 + t) * 2 + col_local], load_complex(twiddles, 4 * j1 * 8))
-    a5 = complex_mul(shared[(320 + t) * 2 + col_local], load_complex(twiddles, 5 * j1 * 8))
-    a6 = complex_mul(shared[(384 + t) * 2 + col_local], load_complex(twiddles, 6 * j1 * 8))
-    a7 = complex_mul(shared[(448 + t) * 2 + col_local], load_complex(twiddles, 7 * j1 * 8))
+    a0 = shared[(0 + t) * 4 + col_local]
+    a1 = complex_mul(shared[(64 + t) * 4 + col_local], load_complex(twiddles, 1 * j1 * 8))
+    a2 = complex_mul(shared[(128 + t) * 4 + col_local], load_complex(twiddles, 2 * j1 * 8))
+    a3 = complex_mul(shared[(192 + t) * 4 + col_local], load_complex(twiddles, 3 * j1 * 8))
+    a4 = complex_mul(shared[(256 + t) * 4 + col_local], load_complex(twiddles, 4 * j1 * 8))
+    a5 = complex_mul(shared[(320 + t) * 4 + col_local], load_complex(twiddles, 5 * j1 * 8))
+    a6 = complex_mul(shared[(384 + t) * 4 + col_local], load_complex(twiddles, 6 * j1 * 8))
+    a7 = complex_mul(shared[(448 + t) * 4 + col_local], load_complex(twiddles, 7 * j1 * 8))
     barrier()
     dft8[INV](a0, a1, a2, a3, a4, a5, a6, a7, y0, y1, y2, y3, y4, y5, y6, y7)
     var o1 = k1 * 64 + j1
-    shared[(o1 + 0) * 2 + col_local] = y0
-    shared[(o1 + 8) * 2 + col_local] = y1
-    shared[(o1 + 16) * 2 + col_local] = y2
-    shared[(o1 + 24) * 2 + col_local] = y3
-    shared[(o1 + 32) * 2 + col_local] = y4
-    shared[(o1 + 40) * 2 + col_local] = y5
-    shared[(o1 + 48) * 2 + col_local] = y6
-    shared[(o1 + 56) * 2 + col_local] = y7
+    shared[(o1 + 0) * 4 + col_local] = y0
+    shared[(o1 + 8) * 4 + col_local] = y1
+    shared[(o1 + 16) * 4 + col_local] = y2
+    shared[(o1 + 24) * 4 + col_local] = y3
+    shared[(o1 + 32) * 4 + col_local] = y4
+    shared[(o1 + 40) * 4 + col_local] = y5
+    shared[(o1 + 48) * 4 + col_local] = y6
+    shared[(o1 + 56) * 4 + col_local] = y7
     barrier()
 
     # Stage 2: L = 64
-    a0 = shared[(0 + t) * 2 + col_local]
-    a1 = complex_mul(shared[(64 + t) * 2 + col_local], load_complex(twiddles, 1 * t))
-    a2 = complex_mul(shared[(128 + t) * 2 + col_local], load_complex(twiddles, 2 * t))
-    a3 = complex_mul(shared[(192 + t) * 2 + col_local], load_complex(twiddles, 3 * t))
-    a4 = complex_mul(shared[(256 + t) * 2 + col_local], load_complex(twiddles, 4 * t))
-    a5 = complex_mul(shared[(320 + t) * 2 + col_local], load_complex(twiddles, 5 * t))
-    a6 = complex_mul(shared[(384 + t) * 2 + col_local], load_complex(twiddles, 6 * t))
-    a7 = complex_mul(shared[(448 + t) * 2 + col_local], load_complex(twiddles, 7 * t))
+    a0 = shared[(0 + t) * 4 + col_local]
+    a1 = complex_mul(shared[(64 + t) * 4 + col_local], load_complex(twiddles, 1 * t))
+    a2 = complex_mul(shared[(128 + t) * 4 + col_local], load_complex(twiddles, 2 * t))
+    a3 = complex_mul(shared[(192 + t) * 4 + col_local], load_complex(twiddles, 3 * t))
+    a4 = complex_mul(shared[(256 + t) * 4 + col_local], load_complex(twiddles, 4 * t))
+    a5 = complex_mul(shared[(320 + t) * 4 + col_local], load_complex(twiddles, 5 * t))
+    a6 = complex_mul(shared[(384 + t) * 4 + col_local], load_complex(twiddles, 6 * t))
+    a7 = complex_mul(shared[(448 + t) * 4 + col_local], load_complex(twiddles, 7 * t))
     dft8[INV](a0, a1, a2, a3, a4, a5, a6, a7, y0, y1, y2, y3, y4, y5, y6, y7)
     store_complex(output, base + (0 + t) * 512, y0)
     store_complex(output, base + (64 + t) * 512, y1)
@@ -490,7 +490,7 @@ def enqueue_fft_2d[SIZE: Int, INV: Bool](
 ) raises:
     comptime if SIZE == 512:
         context.enqueue_function[fft_rows_512[INV]](src, tmp, twiddles, grid_dim=batches * 256, block_dim=128)
-        context.enqueue_function[fft_cols_512[INV]](tmp, dst, twiddles, grid_dim=batches * 256, block_dim=128)
+        context.enqueue_function[fft_cols_512[INV]](tmp, dst, twiddles, grid_dim=batches * 128, block_dim=256)
     elif SIZE == 192:
         context.enqueue_function[fft_rows_192[INV]](src, tmp, twiddles, grid_dim=batches * 48, block_dim=96)
         context.enqueue_function[fft_cols_192[INV]](tmp, dst, twiddles, grid_dim=batches * 48, block_dim=96)

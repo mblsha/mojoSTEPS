@@ -159,6 +159,99 @@ def normalize_cascades_paired[SIZE: Int = 192](source: MutPointer[Float32, MutAn
         output[2 * i + 1] = normalized[1]
 
 
+def cascade_stats_paired_2x[SIZE: Int = 192](
+    source: MutPointer[Float32, MutAnyOrigin],
+    stats: MutPointer[Float32, MutAnyOrigin],
+):
+    """Compute (mean, inv_dev) for BOTH levels of a complex pair in one 128-bit read pass."""
+    comptime PIXELS = SIZE * SIZE
+    comptime INV = Float64(1) / Float64(PIXELS)
+    comptime INVERSE = D2(Float32(INV), Float32(INV - Float64(Float32(INV))))
+    var pair_idx = block_idx.x
+    var src_base = pair_idx * PIXELS
+    var thread = thread_idx.x
+    var sr = D2(0); var qr = D2(0)
+    var si = D2(0); var qi = D2(0)
+    for pixel in range(thread, PIXELS, 256):
+        var c = source.unsafe_load[width=4](4 * (src_base + pixel))
+        var vr = D2(c[0], c[1])
+        var vi = D2(c[2], c[3])
+        sr = dd_add(sr, vr); qr = dd_add(qr, dd_mul(vr, vr))
+        si = dd_add(si, vi); qi = dd_add(qi, dd_mul(vi, vi))
+    var shared = unsafe_stack_allocation[512, C4, address_space=.SHARED]()
+    shared[thread] = C4(sr[0], sr[1], qr[0], qr[1])
+    shared[256 + thread] = C4(si[0], si[1], qi[0], qi[1])
+    barrier()
+    comptime for stage in range(8):
+        comptime offset = 128 >> stage
+        if thread < offset:
+            var a0 = shared[thread]; var b0 = shared[thread + offset]
+            var s0 = dd_add(D2(a0[0], a0[1]), D2(b0[0], b0[1]))
+            var q0 = dd_add(D2(a0[2], a0[3]), D2(b0[2], b0[3]))
+            shared[thread] = C4(s0[0], s0[1], q0[0], q0[1])
+            var a1 = shared[256 + thread]; var b1 = shared[256 + thread + offset]
+            var s1 = dd_add(D2(a1[0], a1[1]), D2(b1[0], b1[1]))
+            var q1 = dd_add(D2(a1[2], a1[3]), D2(b1[2], b1[3]))
+            shared[256 + thread] = C4(s1[0], s1[1], q1[0], q1[1])
+        barrier()
+    if thread < 2:
+        var totals = shared[thread * 256]
+        var mean = dd_mul(D2(totals[0], totals[1]), INVERSE)
+        var variance = dd_add(dd_mul(D2(totals[2], totals[3]), INVERSE), -dd_mul(mean, mean))
+        var root = sqrt(variance[0])
+        var residual = dd_add(variance, -dd_mul(D2(root, 0), D2(root, 0)))
+        var deviation = dd_add(D2(root, 0), D2((residual[0] + residual[1]) / (2 * root), 0))
+        var inv_dev = dd_div(D2(1, 0), deviation)
+        var field = pair_idx * 2 + thread
+        stats.unsafe_store[width=4](4 * field, C4(mean[0], mean[1], inv_dev[0], inv_dev[1]))
+
+
+def apply_filters_paired_members_2x3[SIZE: Int = 192](
+    spectrum: MutPointer[Float32, MutAnyOrigin],
+    filters: MutPointer[Float32, MutAnyOrigin],
+    output: MutPointer[Float32, MutAnyOrigin], total_half_pixels: Int32,
+):
+    """Unpack BOTH paired real members (2*mp, 2*mp+1) in one thread, reading spectrum & filters ONCE."""
+    comptime N = SIZE
+    comptime PIXELS = SIZE * SIZE
+    comptime PAIRS = LEVELS // 2
+    var i = global_idx.x
+    if i >= Int(total_half_pixels):
+        return
+    var mp = i // PIXELS
+    var pixel = i % PIXELS
+    var x = pixel % N
+    var y = pixel // N
+    var nx = (N - x) % N
+    var ny = (N - y) % N
+    var neg_pixel = ny * N + nx
+    var zp = load_complex(spectrum, mp * PIXELS + pixel)
+    var zn = load_complex(spectrum, mp * PIXELS + neg_pixel)
+    var a = D2(zp[0], zp[1])
+    var b = D2(zp[2], zp[3])
+    var c = D2(zn[0], zn[1])
+    var d = D2(zn[2], zn[3])
+    var s0_e = dd_add(a, c)
+    var s1_e = dd_add(b, -d)
+    var sr_e = D2(0.5 * s0_e[0], 0.5 * s0_e[1])
+    var si_e = D2(0.5 * s1_e[0], 0.5 * s1_e[1])
+    var s0_o = dd_add(b, d)
+    var s1_o = dd_add(c, -a)
+    var sr_o = D2(0.5 * s0_o[0], 0.5 * s0_o[1])
+    var si_o = D2(0.5 * s1_o[0], 0.5 * s1_o[1])
+    var out_even = (2 * mp) * PAIRS * PIXELS + pixel
+    var out_odd = (2 * mp + 1) * PAIRS * PIXELS + pixel
+    comptime for pair in range(PAIRS):
+        var wa = filters.unsafe_load[width=2](2 * ((2 * pair) * PIXELS + pixel))
+        var wb = filters.unsafe_load[width=2](2 * ((2 * pair + 1) * PIXELS + pixel))
+        var re_e = dd_add(dd_mul(wa, sr_e), -dd_mul(wb, si_e))
+        var im_e = dd_add(dd_mul(wa, si_e), dd_mul(wb, sr_e))
+        output.unsafe_store[width=4](4 * (out_even + pair * PIXELS), C4(re_e[0], re_e[1], im_e[0], im_e[1]))
+        var re_o = dd_add(dd_mul(wa, sr_o), -dd_mul(wb, si_o))
+        var im_o = dd_add(dd_mul(wa, si_o), dd_mul(wb, sr_o))
+        output.unsafe_store[width=4](4 * (out_odd + pair * PIXELS), C4(re_o[0], re_o[1], im_o[0], im_o[1]))
+
+
 def apply_filters_paired_members_3x[SIZE: Int = 192](
     spectrum: MutPointer[Float32, MutAnyOrigin],
     filters: MutPointer[Float32, MutAnyOrigin],

@@ -70,38 +70,40 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
     var pair_m = m >> 1
     var comp = (m & 1) * 2
     var t = thread_idx.x
-    var old = unsafe_stack_allocation[624, UInt32, address_space=.SHARED]()
-    var next = unsafe_stack_allocation[624, UInt32, address_space=.SHARED]()
+    var mt = unsafe_stack_allocation[1248, UInt32, address_space=.SHARED]()
     var swarp = unsafe_stack_allocation[8, Int32, address_space=.SHARED]()
     var total_valid = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
     var used = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
     var lane = t & 31
     var wid = t >> 5
     for i in range(t, 624, 256):
-        old[i] = states[m * 624 + i]
+        mt[i] = states[m * 624 + i]
     var position = Int(positions[m])
     var produced = 0
+    var cur = 0
+    var nxt = 624
     barrier()
     while produced < PIXELS // 2:
         # The in-place reference twist has three dependency segments and a
-        # final wraparound update. Barriers preserve that exact integer stream.
-        for i in range(t, 227, 256):
-            var y = (old[i] & UInt32(0x80000000)) | (old[i + 1] & UInt32(0x7fffffff))
-            next[i] = old[i + 397] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
+        # final wraparound update. Double-buffered mt[cur..cur+623] / mt[nxt..nxt+623]
+        # avoids the 624-word copy and barrier every iteration.
+        if t < 227:
+            var y = (mt[cur + t] & UInt32(0x80000000)) | (mt[cur + t + 1] & UInt32(0x7fffffff))
+            mt[nxt + t] = mt[cur + t + 397] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
         barrier()
         if t < 227:
             var i = t + 227
-            var y = (old[i] & UInt32(0x80000000)) | (old[i + 1] & UInt32(0x7fffffff))
-            next[i] = next[i - 227] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
+            var y = (mt[cur + i] & UInt32(0x80000000)) | (mt[cur + i + 1] & UInt32(0x7fffffff))
+            mt[nxt + i] = mt[nxt + i - 227] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
         barrier()
         if t < 169:
             var i = t + 454
-            var y = (old[i] & UInt32(0x80000000)) | (old[i + 1] & UInt32(0x7fffffff))
-            next[i] = next[i - 227] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
+            var y = (mt[cur + i] & UInt32(0x80000000)) | (mt[cur + i + 1] & UInt32(0x7fffffff))
+            mt[nxt + i] = mt[nxt + i - 227] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
         barrier()
         if t == 0:
-            var y = (old[623] & UInt32(0x80000000)) | (next[0] & UInt32(0x7fffffff))
-            next[623] = next[396] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
+            var y = (mt[cur + 623] & UInt32(0x80000000)) | (mt[nxt] & UInt32(0x7fffffff))
+            mt[nxt + 623] = mt[nxt + 396] ^ (y >> 1) ^ (UInt32(0x9908b0df) if y & 1 else UInt32(0))
             used[0] = 624
         barrier()
         var x = D2(0)
@@ -110,13 +112,9 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
         var valid = False
         if t < 156:
             var words = SIMD[DType.uint32, 4](0)
-            for j in range(4):
+            comptime for j in range(4):
                 var i = position + 4 * t + j
-                var v = UInt32(0)
-                if i < 624:
-                    v = old[i]
-                else:
-                    v = next[i - 624]
+                var v = mt[cur + i] if i < 624 else mt[nxt + i - 624]
                 words[j] = temper(v)
             x = dd_add(dd_mul(uniform(words[0], words[1]), D2(2, 0)), D2(-1, 0))
             y = dd_add(dd_mul(uniform(words[2], words[3]), D2(2, 0)), D2(-1, 0))
@@ -134,19 +132,19 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
             if lane == 7:
                 total_valid[0] = ws + wv
         barrier()
+        var prev_produced = produced
+        produced += Int(total_valid[0])
         var rank = Int(wscan + swarp[wid]) - 1
-        if valid and produced + rank < PIXELS // 2:
+        if valid and prev_produced + rank < PIXELS // 2:
             var scale = dd_sqrt(dd_div(dd_mul(D2(-2, 0), dd_log(radius)), radius))
             var first = dd_mul(scale, y)
             var second = dd_mul(scale, x)
             comptime if PAIRED:
-                var i = pair_m * PIXELS + 2 * (produced + rank)
-                output[4 * i + comp] = first[0]
-                output[4 * i + comp + 1] = first[1]
-                output[4 * i + 4 + comp] = second[0]
-                output[4 * i + 4 + comp + 1] = second[1]
+                var i = pair_m * PIXELS + 2 * (prev_produced + rank)
+                output.unsafe_store[width=2](4 * i + comp, first)
+                output.unsafe_store[width=2](4 * i + 4 + comp, second)
             else:
-                var i = m * PIXELS + 2 * (produced + rank)
+                var i = m * PIXELS + 2 * (prev_produced + rank)
                 output[4 * i] = first[0]
                 output[4 * i + 1] = first[1]
                 output[4 * i + 2] = 0
@@ -155,25 +153,25 @@ def generate_normals[SIZE: Int = 192, PAIRED: Bool = False](states: MutPointer[U
                 output[4 * i + 5] = second[1]
                 output[4 * i + 6] = 0
                 output[4 * i + 7] = 0
-            if produced + rank + 1 == PIXELS // 2:
+            if prev_produced + rank + 1 == PIXELS // 2:
                 used[0] = Int32((t + 1) * 4)
-        barrier()
-        produced += Int(total_valid[0])
         if produced >= PIXELS // 2:
+            barrier()
             var consumed = position + Int(used[0])
             if consumed <= 624:
                 for i in range(t, 624, 256):
-                    states[m * 624 + i] = old[i]
+                    states[m * 624 + i] = mt[cur + i]
             else:
                 for i in range(t, 624, 256):
-                    states[m * 624 + i] = next[i]
+                    states[m * 624 + i] = mt[nxt + i]
                 consumed -= 624
             if t == 0:
                 positions[m] = Int32(consumed)
         else:
-            for i in range(t, 624, 256):
-                old[i] = next[i]
-        barrier()
+            var tmp = cur
+            cur = nxt
+            nxt = tmp
+            barrier()
 
 
 @inline(.always)
